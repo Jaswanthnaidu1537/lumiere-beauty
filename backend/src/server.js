@@ -1,0 +1,89 @@
+const express = require('express');
+const dotenv = require('dotenv');
+const path = require('path');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const compression = require('compression');
+const cookieParser = require('cookie-parser');
+
+dotenv.config({ path: path.join(__dirname, '../.env') });
+
+const { connectDB } = require('./config/db');
+const errorHandler = require('./middleware/errorHandler');
+const { globalLimiter } = require('./middleware/rateLimiter');
+const initScheduler = require('./jobs/scheduler');
+
+// Routes
+const authRoutes = require('./routes/auth');
+const productRoutes = require('./routes/products');
+const categoryRoutes = require('./routes/categories');
+const cartRoutes = require('./routes/cart');
+const orderRoutes = require('./routes/orders');
+const reviewRoutes = require('./routes/reviews');
+const couponRoutes = require('./routes/coupons');
+const notificationRoutes = require('./routes/notifications');
+const quizRoutes = require('./routes/quiz');
+const adminRoutes = require('./routes/admin');
+
+const app = express();
+
+// Core Middleware
+app.use(
+  cors({
+    origin: process.env.CLIENT_URL || 'http://localhost:3000',
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Admin-Key']
+  })
+);
+
+app.use(helmet({ crossOriginResourcePolicy: false }));
+if (process.env.NODE_ENV === 'development') {
+  app.use(morgan('dev'));
+}
+app.use(compression());
+app.use(cookieParser());
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+app.use('/api', globalLimiter);
+
+// Mount API Routes
+app.use('/api/auth', authRoutes);
+app.use('/api/products', productRoutes);
+app.use('/api/categories', categoryRoutes);
+app.use('/api/cart', cartRoutes);
+app.use('/api/orders', orderRoutes);
+app.use('/api/reviews', reviewRoutes);
+app.use('/api/coupons', couponRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/quiz', quizRoutes);
+app.use('/api/admin', adminRoutes);
+
+// Health check endpoint
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date(), message: 'Lumière Beauty API is operating smoothly ✨' });
+});
+
+// Global Error Handling Middleware
+app.use(errorHandler);
+
+if (process.env.NODE_ENV !== 'test') {
+  const PORT = process.env.PORT || 3001;
+  connectDB().then(() => {
+    initScheduler();
+    app.listen(PORT, () => {
+      console.log(`
+╔══════════════════════════════════════════════════════════╗
+║      ✨ LUMIÈRE BEAUTY — MERN STACK BACKEND ✨           ║
+╠══════════════════════════════════════════════════════════╣
+║  API:     http://localhost:${PORT}/api                      ║
+║  Health:  http://localhost:${PORT}/api/health               ║
+╚══════════════════════════════════════════════════════════╝
+      `);
+    });
+  });
+}
+
+module.exports = app;

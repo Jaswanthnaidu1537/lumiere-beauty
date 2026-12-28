@@ -1,0 +1,359 @@
+const express = require('express');
+const router = express.Router();
+const User = require('../models/User');
+const Product = require('../models/Product');
+const Order = require('../models/Order');
+const Review = require('../models/Review');
+const Coupon = require('../models/Coupon');
+const AuditLog = require('../models/AuditLog');
+const Category = require('../models/Category');
+const { protect, adminOnly, superAdminOnly, adminKey } = require('../middleware/auth');
+
+router.use(protect, adminOnly, adminKey);
+
+// @route   GET /api/admin/dashboard
+router.get('/dashboard', async (req, res, next) => {
+  try {
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfWeek = new Date(now.setDate(now.getDate() - now.getDay()));
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+
+    // Revenue aggregations
+    const [revToday, revWeek, revMonth, revTotal] = await Promise.all([
+      Order.aggregate([
+        { $match: { createdAt: { $gte: startOfToday }, status: { $ne: 'cancelled' } } },
+        { $group: { _id: null, total: { $sum: '$pricing.total' } } }
+      ]),
+      Order.aggregate([
+        { $match: { createdAt: { $gte: startOfWeek }, status: { $ne: 'cancelled' } } },
+        { $group: { _id: null, total: { $sum: '$pricing.total' } } }
+      ]),
+      Order.aggregate([
+        { $match: { createdAt: { $gte: startOfMonth }, status: { $ne: 'cancelled' } } },
+        { $group: { _id: null, total: { $sum: '$pricing.total' } } }
+      ]),
+      Order.aggregate([
+        { $match: { status: { $ne: 'cancelled' } } },
+        { $group: { _id: null, total: { $sum: '$pricing.total' } } }
+      ])
+    ]);
+
+    // Order Stats
+    const [ordersToday, totalOrders, pendingOrders, statusCountsArr] = await Promise.all([
+      Order.countDocuments({ createdAt: { $gte: startOfToday } }),
+      Order.countDocuments(),
+      Order.countDocuments({ status: 'pending' }),
+      Order.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }])
+    ]);
+
+    const byStatus = {};
+    statusCountsArr.forEach((sc) => (byStatus[sc._id] = sc.count));
+
+    // Customer Stats
+    const [totalCustomers, customersToday, activeCustomers] = await Promise.all([
+      User.countDocuments({ role: 'customer' }),
+      User.countDocuments({ role: 'customer', createdAt: { $gte: startOfToday } }),
+      User.countDocuments({ role: 'customer', isActive: true })
+    ]);
+
+    // Product & Inventory Stats
+    const [totalProducts, activeProducts, allProds] = await Promise.all([
+      Product.countDocuments(),
+      Product.countDocuments({ isActive: true }),
+      Product.find({ isActive: true }).select('name variants')
+    ]);
+
+    let lowStockCount = 0;
+    let outOfStockCount = 0;
+    allProds.forEach((p) => {
+      p.variants.forEach((v) => {
+        if (v.stock === 0) outOfStockCount++;
+        else if (v.stock <= 5) lowStockCount++;
+      });
+    });
+
+    // Review Stats
+    const pendingReviews = await Review.countDocuments({ isApproved: false });
+
+    // 30 Days Revenue Chart Data
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const revenueChartData = await Order.aggregate([
+      { $match: { createdAt: { $gte: thirtyDaysAgo }, status: { $ne: 'cancelled' } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+          revenue: { $sum: '$pricing.total' },
+          orders: { $sum: 1 }
+        }
+      },
+      { $sort: { _id: 1 } }
+    ]);
+
+    const formattedChart = revenueChartData.map((d) => ({
+      date: d._id,
+      revenue: d.revenue,
+      orders: d.orders
+    }));
+
+    // Top 10 Bestselling Products
+    const topProducts = await Product.find({ isActive: true })
+      .sort({ totalSold: -1 })
+      .limit(10)
+      .select('name images totalSold variants brand');
+
+    // Recent 10 Orders
+    const recentOrders = await Order.find()
+      .populate('user', 'name email avatar')
+      .sort({ createdAt: -1 })
+      .limit(10);
+
+    res.json({
+      success: true,
+      stats: {
+        revenue: {
+          today: revToday[0]?.total || 0,
+          week: revWeek[0]?.total || 0,
+          month: revMonth[0]?.total || 0,
+          total: revTotal[0]?.total || 0
+        },
+        orders: {
+          today: ordersToday,
+          total: totalOrders,
+          pending: pendingOrders,
+          byStatus
+        },
+        customers: {
+          total: totalCustomers,
+          today: customersToday,
+          active: activeCustomers
+        },
+        products: {
+          total: totalProducts,
+          active: activeProducts,
+          lowStock: lowStockCount,
+          outOfStock: outOfStockCount
+        },
+        reviews: {
+          pending: pendingReviews
+        }
+      },
+      revenueChart: formattedChart,
+      topProducts,
+      recentOrders
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   GET /api/admin/analytics
+router.get('/analytics', async (req, res, next) => {
+  try {
+    const totalOrders = await Order.countDocuments({ status: { $ne: 'cancelled' } });
+    const revTotal = await Order.aggregate([
+      { $match: { status: { $ne: 'cancelled' } } },
+      { $group: { _id: null, total: { $sum: '$pricing.total' } } }
+    ]);
+
+    const avgOrderValue = totalOrders > 0 ? (revTotal[0]?.total || 0) / totalOrders : 0;
+
+    // Customer segmentation: repeat buyers vs single order buyers
+    const userOrderCounts = await Order.aggregate([
+      { $group: { _id: '$user', orderCount: { $sum: 1 } } }
+    ]);
+    const repeatBuyers = userOrderCounts.filter((u) => u.orderCount > 1).length;
+    const repeatRate = userOrderCounts.length > 0 ? (repeatBuyers / userOrderCounts.length) * 100 : 0;
+
+    // Heatmap of orders by hour of day
+    const hourlyHeatmap = await Order.aggregate([
+      { $group: { _id: { $hour: '$createdAt' }, count: { $sum: 1 } } },
+      { $sort: { _id: 1 } }
+    ]);
+
+    res.json({
+      success: true,
+      metrics: {
+        averageOrderValue: Number(avgOrderValue.toFixed(2)),
+        repeatPurchaseRate: Number(repeatRate.toFixed(1)),
+        totalCustomersWithOrders: userOrderCounts.length,
+        repeatBuyersCount: repeatBuyers
+      },
+      hourlyHeatmap
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   GET /api/admin/users
+router.get('/users', async (req, res, next) => {
+  try {
+    const { role, search, page = 1, limit = 15 } = req.query;
+    const query = {};
+
+    if (role) query.role = role;
+    if (search) {
+      query.$or = [{ name: new RegExp(search, 'i') }, { email: new RegExp(search, 'i') }];
+    }
+
+    const pageNum = parseInt(page, 10);
+    const limitNum = parseInt(limit, 10);
+
+    const [users, total] = await Promise.all([
+      User.find(query).select('-password').sort({ createdAt: -1 }).skip((pageNum - 1) * limitNum).limit(limitNum),
+      User.countDocuments(query)
+    ]);
+
+    res.json({ success: true, users, total, page: pageNum, totalPages: Math.ceil(total / limitNum) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   GET /api/admin/users/:id
+router.get('/users/:id', async (req, res, next) => {
+  try {
+    const user = await User.findById(req.params.id).select('-password').populate('wishlist');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const orderHistory = await Order.find({ user: user._id }).sort({ createdAt: -1 });
+    const totalSpent = orderHistory.reduce((sum, o) => (o.status !== 'cancelled' ? sum + o.pricing.total : sum), 0);
+
+    res.json({ success: true, user, orderHistory, totalSpent });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   PUT /api/admin/users/:id/role
+router.put('/users/:id/role', superAdminOnly, async (req, res, next) => {
+  try {
+    const { role } = req.body;
+    const user = await User.findByIdAndUpdate(req.params.id, { role }, { new: true }).select('-password');
+    res.json({ success: true, user });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   PUT /api/admin/users/:id/status
+router.put('/users/:id/status', async (req, res, next) => {
+  try {
+    const user = await User.findById(req.params.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    user.isActive = !user.isActive;
+    await user.save();
+    res.json({
+      success: true,
+      message: `User account ${user.isActive ? 'activated' : 'deactivated'}`,
+      user: user.toSafeObject()
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   GET /api/admin/inventory
+router.get('/inventory', async (req, res, next) => {
+  try {
+    const { filter, search } = req.query;
+    let query = { isActive: true };
+
+    if (search) {
+      query.$or = [{ name: new RegExp(search, 'i') }, { brand: new RegExp(search, 'i') }];
+    }
+
+    const products = await Product.find(query).populate('category', 'name').sort({ name: 1 });
+
+    const items = [];
+    products.forEach((p) => {
+      p.variants.forEach((v) => {
+        let stockStatus = 'in_stock';
+        if (v.stock === 0) stockStatus = 'out_of_stock';
+        else if (v.stock <= 5) stockStatus = 'low_stock';
+
+        if (!filter || filter === 'all' || filter === stockStatus) {
+          items.push({
+            productId: p._id,
+            productName: p.name,
+            brand: p.brand,
+            category: p.category?.name || 'Uncategorized',
+            image: p.images[0]?.url || '',
+            variantId: v._id,
+            variantName: v.name,
+            sku: v.sku,
+            price: v.price,
+            salePrice: v.salePrice,
+            stock: v.stock,
+            stockStatus
+          });
+        }
+      });
+    });
+
+    res.json({ success: true, items });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   PUT /api/admin/inventory/bulk-update
+router.put('/inventory/bulk-update', async (req, res, next) => {
+  try {
+    const { updates = [] } = req.body; // array of { productId, sku, stock }
+
+    for (const update of updates) {
+      await Product.updateOne(
+        { _id: update.productId, 'variants.sku': update.sku },
+        { $set: { 'variants.$.stock': update.stock } }
+      );
+    }
+
+    res.json({ success: true, message: 'Stock levels updated successfully' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   GET /api/admin/audit-log
+router.get('/audit-log', async (req, res, next) => {
+  try {
+    const { page = 1, limit = 20 } = req.query;
+    const pageNum = parseInt(page, 10);
+    const limitNum = parseInt(limit, 10);
+
+    const [logs, total] = await Promise.all([
+      AuditLog.find()
+        .populate('admin', 'name email')
+        .sort({ createdAt: -1 })
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum),
+      AuditLog.countDocuments()
+    ]);
+
+    res.json({ success: true, logs, total, page: pageNum, totalPages: Math.ceil(total / limitNum) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   GET /api/admin/reviews
+router.get('/reviews', async (req, res, next) => {
+  try {
+    const reviews = await Review.find()
+      .populate('user', 'name email avatar')
+      .populate('product', 'name images brand')
+      .sort({ createdAt: -1 });
+
+    res.json({ success: true, reviews });
+  } catch (err) {
+    next(err);
+  }
+});
+
+module.exports = router;

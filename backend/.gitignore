@@ -1,0 +1,16 @@
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Local uploaded images
+uploads/
+
+# Logs & OS files
+*.log
+npm-debug.log*
+coverage/
+.DS_Store
