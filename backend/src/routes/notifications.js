@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const Notification = require('../models/Notification');
 const { protect } = require('../middleware/auth');
@@ -7,8 +8,8 @@ const { protect } = require('../middleware/auth');
 router.get('/', protect, async (req, res, next) => {
   try {
     const { page = 1, limit = 10 } = req.query;
-    const pageNum = parseInt(page, 10);
-    const limitNum = parseInt(limit, 10);
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 50);
 
     const [notifications, total] = await Promise.all([
       Notification.find({ user: req.user._id })
@@ -37,10 +38,13 @@ router.get('/unread-count', protect, async (req, res, next) => {
 // @route   PUT /api/notifications/:id/read
 router.put('/:id/read', protect, async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid notification ID' });
+    }
     const notification = await Notification.findOneAndUpdate(
       { _id: req.params.id, user: req.user._id },
       { isRead: true },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!notification) {
       return res.status(404).json({ success: false, message: 'Notification not found' });

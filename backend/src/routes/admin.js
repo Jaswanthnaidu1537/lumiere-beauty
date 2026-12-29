@@ -260,11 +260,12 @@ router.get('/users', async (req, res, next) => {
 
     if (role) query.role = role;
     if (search) {
-      query.$or = [{ name: new RegExp(search, 'i') }, { email: new RegExp(search, 'i') }];
+      const safe = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = [{ name: new RegExp(safe, 'i') }, { email: new RegExp(safe, 'i') }];
     }
 
-    const pageNum = parseInt(page, 10);
-    const limitNum = parseInt(limit, 10);
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 15, 1), 100);
 
     const [users, total] = await Promise.all([
       User.find(query).select('-password').sort({ createdAt: -1 }).skip((pageNum - 1) * limitNum).limit(limitNum),
@@ -280,6 +281,9 @@ router.get('/users', async (req, res, next) => {
 // @route   GET /api/admin/users/:id
 router.get('/users/:id', async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID' });
+    }
     const user = await User.findById(req.params.id).select('-password').populate('wishlist');
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
@@ -288,7 +292,7 @@ router.get('/users/:id', async (req, res, next) => {
     const orderHistory = await Order.find({ user: user._id }).sort({ createdAt: -1 });
     const totalSpent = orderHistory.reduce((sum, o) => (o.status !== 'cancelled' ? sum + o.pricing.total : sum), 0);
 
-    res.json({ success: true, user, orderHistory, totalSpent });
+    res.json({ success: true, user: user.toSafeObject(), orderHistory, totalSpent });
   } catch (err) {
     next(err);
   }
@@ -297,9 +301,18 @@ router.get('/users/:id', async (req, res, next) => {
 // @route   PUT /api/admin/users/:id/role
 router.put('/users/:id/role', superAdminOnly, async (req, res, next) => {
   try {
-    const { role } = req.body;
-    const user = await User.findByIdAndUpdate(req.params.id, { role }, { new: true }).select('-password');
-    res.json({ success: true, user });
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID' });
+    }
+    const { role } = req.body || {};
+    if (!['customer', 'admin', 'superadmin'].includes(role)) {
+      return res.status(400).json({ success: false, message: 'Invalid role' });
+    }
+    const user = await User.findByIdAndUpdate(req.params.id, { role }, { returnDocument: 'after' }).select('-password');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    res.json({ success: true, user: user.toSafeObject() });
   } catch (err) {
     next(err);
   }
@@ -341,7 +354,8 @@ router.get('/inventory', async (req, res, next) => {
     let query = { isActive: true };
 
     if (search) {
-      query.$or = [{ name: new RegExp(search, 'i') }, { brand: new RegExp(search, 'i') }];
+      const safe = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = [{ name: new RegExp(safe, 'i') }, { brand: new RegExp(safe, 'i') }];
     }
 
     const products = await Product.find(query).populate('category', 'name').sort({ name: 1 });
@@ -383,6 +397,9 @@ router.put('/inventory/bulk-update', async (req, res, next) => {
   try {
     const { updates = [] } = req.body; // array of { productId, sku, stock }
     for (const update of updates) {
+      if (!mongoose.Types.ObjectId.isValid(update.productId)) {
+        return res.status(400).json({ success: false, message: 'Invalid product ID in bulk update' });
+      }
       const stock = Number(update.stock);
       if (!Number.isInteger(stock) || stock < 0) {
         return res.status(400).json({ success: false, message: 'Stock must be a non-negative whole number' });

@@ -7,7 +7,13 @@ const jwt = require('jsonwebtoken');
 // @route   POST /api/quiz/results
 router.post('/results', async (req, res, next) => {
   try {
-    const { skinType, concerns = [], ageGroup, climate, budget } = req.body;
+    const skinType = typeof req.body?.skinType === 'string' ? req.body.skinType.trim() : '';
+    const concerns = Array.isArray(req.body?.concerns)
+      ? req.body.concerns.filter((c) => typeof c === 'string' && c.trim()).map((c) => c.trim())
+      : [];
+    const ageGroup = typeof req.body?.ageGroup === 'string' ? req.body.ageGroup.trim() : '';
+    const climate = typeof req.body?.climate === 'string' ? req.body.climate.trim() : '';
+    const budget = typeof req.body?.budget === 'string' ? req.body.budget.trim() : '';
 
     // Search query for matching products
     const query = { isActive: true };
@@ -17,9 +23,10 @@ router.post('/results', async (req, res, next) => {
     }
 
     if (concerns.length > 0) {
+      const escapedConcerns = concerns.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
       query.$or = [
         { tags: { $in: concerns } },
-        { description: { $regex: concerns.join('|'), $options: 'i' } }
+        { description: { $regex: escapedConcerns.join('|'), $options: 'i' } }
       ];
     }
 

@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
@@ -371,26 +372,40 @@ router.put(
 );
 
 // Address endpoints
-router.post('/me/addresses', protect, async (req, res, next) => {
-  try {
-    const { label, street, city, state, pincode, isDefault } = req.body;
-    const user = await User.findById(req.user._id);
+router.post(
+  '/me/addresses',
+  protect,
+  validate([
+    body('street').trim().notEmpty().withMessage('Street is required'),
+    body('city').trim().notEmpty().withMessage('City is required'),
+    body('state').trim().notEmpty().withMessage('State is required'),
+    body('pincode').trim().notEmpty().withMessage('Pincode is required'),
+    body('label').optional().trim().isLength({ max: 40 }).withMessage('Label too long')
+  ]),
+  async (req, res, next) => {
+    try {
+      const { label = 'Home', street, city, state, pincode, isDefault } = req.body;
+      const user = await User.findById(req.user._id);
 
-    if (isDefault) {
-      user.addresses.forEach((addr) => (addr.isDefault = false));
+      if (isDefault) {
+        user.addresses.forEach((addr) => (addr.isDefault = false));
+      }
+
+      user.addresses.push({ label, street, city, state, pincode, isDefault: isDefault || user.addresses.length === 0 });
+      await user.save();
+      res.json({ success: true, addresses: user.addresses });
+    } catch (err) {
+      next(err);
     }
-
-    user.addresses.push({ label, street, city, state, pincode, isDefault: isDefault || user.addresses.length === 0 });
-    await user.save();
-    res.json({ success: true, addresses: user.addresses });
-  } catch (err) {
-    next(err);
   }
-});
+);
 
 router.put('/me/addresses/:id', protect, async (req, res, next) => {
   try {
-    const { label, street, city, state, pincode, isDefault } = req.body;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid address ID' });
+    }
+    const { label, street, city, state, pincode, isDefault } = req.body || {};
     const user = await User.findById(req.user._id);
     const addr = user.addresses.id(req.params.id);
 
@@ -418,6 +433,9 @@ router.put('/me/addresses/:id', protect, async (req, res, next) => {
 
 router.delete('/me/addresses/:id', protect, async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid address ID' });
+    }
     const user = await User.findById(req.user._id);
     user.addresses = user.addresses.filter((a) => a._id.toString() !== req.params.id);
     await user.save();
@@ -494,8 +512,11 @@ router.post(
 // Wishlist Endpoints
 router.post('/me/wishlist/:productId', protect, async (req, res, next) => {
   try {
-    const user = await User.findById(req.user._id);
     const productId = req.params.productId;
+    if (!mongoose.Types.ObjectId.isValid(productId)) {
+      return res.status(400).json({ success: false, message: 'Invalid product ID' });
+    }
+    const user = await User.findById(req.user._id);
 
     const exists = user.wishlist.some((id) => id.toString() === productId);
     if (exists) {

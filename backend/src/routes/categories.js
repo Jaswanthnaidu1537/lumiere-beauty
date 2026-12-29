@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const Category = require('../models/Category');
 const Product = require('../models/Product');
@@ -55,7 +56,18 @@ router.get('/:slug', async (req, res, next) => {
 // @route   POST /api/categories
 router.post('/', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
-    const category = await Category.create(req.body);
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name) {
+      return res.status(400).json({ success: false, message: 'Category name is required' });
+    }
+    const category = await Category.create({
+      name,
+      description: req.body?.description || '',
+      image: req.body?.image || {},
+      parentCategory: req.body?.parentCategory || null,
+      isActive: req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true,
+      sortOrder: Number.isFinite(Number(req.body?.sortOrder)) ? Number(req.body.sortOrder) : 0
+    });
     res.status(201).json({ success: true, category });
   } catch (err) {
     next(err);
@@ -65,7 +77,17 @@ router.post('/', protect, adminOnly, adminKey, async (req, res, next) => {
 // @route   PUT /api/categories/:id
 router.put('/:id', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
-    const category = await Category.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid category ID' });
+    }
+    const allowed = {};
+    for (const key of ['name', 'description', 'image', 'parentCategory', 'isActive', 'sortOrder']) {
+      if (req.body?.[key] !== undefined) allowed[key] = req.body[key];
+    }
+    const category = await Category.findByIdAndUpdate(req.params.id, allowed, {
+      returnDocument: 'after',
+      runValidators: true
+    });
     if (!category) {
       return res.status(404).json({ success: false, message: 'Category not found' });
     }
@@ -78,6 +100,9 @@ router.put('/:id', protect, adminOnly, adminKey, async (req, res, next) => {
 // @route   DELETE /api/categories/:id
 router.delete('/:id', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid category ID' });
+    }
     const productsLinked = await Product.countDocuments({ category: req.params.id, isActive: true });
     if (productsLinked > 0) {
       return res.status(400).json({

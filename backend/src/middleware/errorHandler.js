@@ -1,5 +1,5 @@
 const errorHandler = (err, req, res, next) => {
-  console.error('🔥 Global Error Handler:', err);
+  console.error('🔥 Global Error Handler:', err.name, err.message);
 
   let statusCode = err.statusCode || (res.statusCode === 200 ? 500 : res.statusCode);
   let message = err.message || 'Internal Server Error';
@@ -16,6 +16,12 @@ const errorHandler = (err, req, res, next) => {
     }
   }
 
+  // Invalid JSON body error
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    statusCode = 400;
+    message = 'Invalid JSON request body';
+  }
+
   // Mongoose validation error
   if (err.name === 'ValidationError') {
     statusCode = 400;
@@ -25,14 +31,14 @@ const errorHandler = (err, req, res, next) => {
   // Mongoose CastError (bad ObjectId)
   if (err.name === 'CastError') {
     statusCode = 400;
-    message = `Resource not found with invalid id: ${err.value}`;
+    message = 'Invalid resource ID format';
   }
 
   // Mongoose Duplicate Key (11000)
   if (err.code === 11000) {
     statusCode = 409;
-    const field = Object.keys(err.keyValue)[0];
-    message = `Duplicate field value entered for: ${field}`;
+    const field = Object.keys(err.keyValue || {})[0] || 'field';
+    message = `Duplicate value entered for: ${field}`;
   }
 
   // JWT Errors
@@ -46,10 +52,15 @@ const errorHandler = (err, req, res, next) => {
     message = 'Token has expired';
   }
 
+  // Never leak internal error messages for unexpected 500s in production
+  if (statusCode >= 500 && process.env.NODE_ENV === 'production') {
+    message = 'Internal Server Error';
+  }
+
+  // Never expose stack traces in API responses
   res.status(statusCode).json({
     success: false,
-    message,
-    stack: process.env.NODE_ENV === 'production' ? null : err.stack
+    message
   });
 };
 

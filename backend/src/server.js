@@ -39,7 +39,7 @@ app.use(
   })
 );
 
-app.use(helmet({ crossOriginResourcePolicy: false }));
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 if (process.env.NODE_ENV === 'development') {
   app.use(morgan('dev'));
 }
@@ -66,6 +66,11 @@ app.use('/api/admin', adminRoutes);
 // Health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date(), message: 'Lumière Beauty API is operating smoothly ✨' });
+});
+
+// 404 handler for unknown API routes (clean JSON, no HTML stack trace)
+app.use('/api', (req, res) => {
+  res.status(404).json({ success: false, message: 'API route not found' });
 });
 
 // Global Error Handling Middleware

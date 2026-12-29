@@ -1,16 +1,33 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const Review = require('../models/Review');
 const Product = require('../models/Product');
 const Order = require('../models/Order');
 const { protect, adminOnly, adminKey } = require('../middleware/auth');
 
+const recalculateProductRating = async (productId) => {
+  const stats = await Review.aggregate([
+    { $match: { product: productId, isApproved: true } },
+    { $group: { _id: '$product', avgRating: { $avg: '$rating' }, count: { $sum: 1 } } }
+  ]);
+
+  await Product.findByIdAndUpdate(productId, {
+    averageRating: stats[0] ? Number(stats[0].avgRating.toFixed(1)) : 0,
+    reviewCount: stats[0] ? stats[0].count : 0
+  });
+};
+
 // @route   GET /api/reviews/product/:productId
 router.get('/product/:productId', async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.productId)) {
+      return res.status(400).json({ success: false, message: 'Invalid product ID' });
+    }
+
     const { page = 1, limit = 10 } = req.query;
-    const pageNum = parseInt(page, 10);
-    const limitNum = parseInt(limit, 10);
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 50);
 
     const [reviews, total] = await Promise.all([
       Review.find({ product: req.params.productId, isApproved: true })
@@ -36,8 +53,30 @@ router.get('/product/:productId', async (req, res, next) => {
 // @route   POST /api/reviews/product/:productId
 router.post('/product/:productId', protect, async (req, res, next) => {
   try {
-    const { rating, title, body, images = [] } = req.body;
     const productId = req.params.productId;
+    if (!mongoose.Types.ObjectId.isValid(productId)) {
+      return res.status(400).json({ success: false, message: 'Invalid product ID' });
+    }
+
+    const product = await Product.findOne({ _id: productId, isActive: true });
+    if (!product) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
+
+    const ratingNum = Number(req.body?.rating);
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+
+    if (!Number.isInteger(ratingNum) || ratingNum < 1 || ratingNum > 5) {
+      return res.status(400).json({ success: false, message: 'Rating must be a whole number from 1 to 5' });
+    }
+    if (!title || title.length > 120) {
+      return res.status(400).json({ success: false, message: 'Title is required (max 120 characters)' });
+    }
+    if (!body || body.length > 2000) {
+      return res.status(400).json({ success: false, message: 'Review body is required (max 2000 characters)' });
+    }
+
     const userId = req.user._id;
 
     // Check existing review
@@ -54,28 +93,17 @@ router.post('/product/:productId', protect, async (req, res, next) => {
     });
 
     const review = await Review.create({
-      product: productId,
+      product: product._id,
       user: userId,
-      rating: Number(rating),
+      rating: ratingNum,
       title,
       body,
-      images,
+      images: [],
       isVerifiedPurchase: !!verifiedOrder,
-      isApproved: true // Auto-approve for smooth demo experience
+      isApproved: true
     });
 
-    // Recalculate product rating
-    const stats = await Review.aggregate([
-      { $match: { product: product._id || review.product, isApproved: true } },
-      { $group: { _id: '$product', avgRating: { $avg: '$rating' }, count: { $sum: 1 } } }
-    ]);
-
-    if (stats.length > 0) {
-      await Product.findByIdAndUpdate(productId, {
-        averageRating: Number(stats[0].avgRating.toFixed(1)),
-        reviewCount: stats[0].count
-      });
-    }
+    await recalculateProductRating(product._id);
 
     res.status(201).json({
       success: true,
@@ -90,6 +118,10 @@ router.post('/product/:productId', protect, async (req, res, next) => {
 // @route   PUT /api/reviews/:id/helpful
 router.put('/:id/helpful', protect, async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid review ID' });
+    }
+
     const review = await Review.findById(req.params.id);
     if (!review) {
       return res.status(404).json({ success: false, message: 'Review not found' });
@@ -114,6 +146,10 @@ router.put('/:id/helpful', protect, async (req, res, next) => {
 // @route   PUT /api/reviews/:id/approve
 router.put('/:id/approve', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid review ID' });
+    }
+
     const review = await Review.findById(req.params.id);
     if (!review) {
       return res.status(404).json({ success: false, message: 'Review not found' });
@@ -121,19 +157,7 @@ router.put('/:id/approve', protect, adminOnly, adminKey, async (req, res, next) 
 
     review.isApproved = true;
     await review.save();
-
-    // Recalculate rating
-    const stats = await Review.aggregate([
-      { $match: { product: review.product, isApproved: true } },
-      { $group: { _id: '$product', avgRating: { $avg: '$rating' }, count: { $sum: 1 } } }
-    ]);
-
-    if (stats.length > 0) {
-      await Product.findByIdAndUpdate(review.product, {
-        averageRating: Number(stats[0].avgRating.toFixed(1)),
-        reviewCount: stats[0].count
-      });
-    }
+    await recalculateProductRating(review.product);
 
     res.json({ success: true, message: 'Review approved', review });
   } catch (err) {
@@ -144,6 +168,10 @@ router.put('/:id/approve', protect, adminOnly, adminKey, async (req, res, next) 
 // @route   DELETE /api/reviews/:id
 router.delete('/:id', protect, async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid review ID' });
+    }
+
     const review = await Review.findById(req.params.id);
     if (!review) {
       return res.status(404).json({ success: false, message: 'Review not found' });
@@ -154,18 +182,8 @@ router.delete('/:id', protect, async (req, res, next) => {
     }
 
     const productId = review.product;
-    await review.remove();
-
-    // Recalculate rating
-    const stats = await Review.aggregate([
-      { $match: { product: productId, isApproved: true } },
-      { $group: { _id: '$product', avgRating: { $avg: '$rating' }, count: { $sum: 1 } } }
-    ]);
-
-    await Product.findByIdAndUpdate(productId, {
-      averageRating: stats[0] ? Number(stats[0].avgRating.toFixed(1)) : 0,
-      reviewCount: stats[0] ? stats[0].count : 0
-    });
+    await review.deleteOne();
+    await recalculateProductRating(productId);
 
     res.json({ success: true, message: 'Review deleted' });
   } catch (err) {
