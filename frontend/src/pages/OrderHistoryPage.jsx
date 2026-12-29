@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useParams } from 'react-router-dom';
 import { orderAPI } from '../services/api';
 import toast from 'react-hot-toast';
 import { FiPackage, FiTruck, FiCheckCircle, FiClock, FiXCircle } from 'react-icons/fi';
 
 const OrderHistoryPage = () => {
+  const { id: selectedOrderId } = useParams();
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filterStatus, setFilterStatus] = useState('all');
@@ -40,16 +41,22 @@ const OrderHistoryPage = () => {
     ? orders
     : orders.filter((o) => o.status === filterStatus);
 
-  const getStatusBadge = (status) => {
-    switch (status) {
+  const getStatusBadge = (order) => {
+    switch (order.status) {
       case 'delivered':
         return <span className="bg-green-100 text-green-800 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1"><FiCheckCircle /> Delivered</span>;
       case 'shipped':
         return <span className="bg-blue-100 text-blue-800 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1"><FiTruck /> Shipped</span>;
       case 'cancelled':
         return <span className="bg-red-100 text-red-800 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1"><FiXCircle /> Cancelled</span>;
+      case 'pending':
+        return (
+          <span className="bg-amber-100 text-amber-800 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1">
+            <FiClock /> {order.payment?.status === 'pending' ? 'PENDING PAYMENT' : 'PENDING'}
+          </span>
+        );
       default:
-        return <span className="bg-amber-100 text-amber-800 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1"><FiClock /> {status.toUpperCase()}</span>;
+        return <span className="bg-amber-100 text-amber-800 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1"><FiClock /> {order.status.toUpperCase()}</span>;
     }
   };
 
@@ -97,14 +104,19 @@ const OrderHistoryPage = () => {
         ) : (
           <div className="space-y-6">
             {filteredOrders.map((order) => (
-              <div key={order._id} className="bg-white p-6 rounded-3xl border border-cream shadow-sm">
+              <div
+                key={order._id}
+                className={`bg-white p-6 rounded-3xl border shadow-sm ${
+                  selectedOrderId === order._id ? 'border-rose ring-2 ring-rose/40' : 'border-cream'
+                }`}
+              >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-cream gap-2">
                   <div>
                     <span className="font-serif font-bold text-lg text-navy">Order #{order.orderNumber}</span>
                     <p className="text-xs text-gray-400">Placed on {new Date(order.createdAt).toLocaleDateString()}</p>
                   </div>
                   <div className="flex items-center gap-3">
-                    {getStatusBadge(order.status)}
+                    {getStatusBadge(order)}
                     <span className="font-serif font-bold text-lg text-navy">₹{order.pricing.total}</span>
                   </div>
                 </div>

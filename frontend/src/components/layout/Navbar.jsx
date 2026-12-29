@@ -16,6 +16,7 @@ import {
 } from 'react-icons/fi';
 import { toggleCartDrawer, toggleSearchModal, toggleMobileMenu } from '../../store/slices/uiSlice';
 import { logoutUser } from '../../store/slices/authSlice';
+import { clearCartState } from '../../store/slices/cartSlice';
 import { fetchNotifications, markNotificationRead } from '../../store/slices/notificationSlice';
 
 const Navbar = () => {
@@ -54,6 +55,7 @@ const Navbar = () => {
 
   const handleLogout = () => {
     dispatch(logoutUser());
+    dispatch(clearCartState());
     setUserDropdownOpen(false);
     navigate('/login');
   };

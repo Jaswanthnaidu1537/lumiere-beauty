@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import { useSelector, useDispatch } from 'react-redux';
 import toast from 'react-hot-toast';
-import { FiLock, FiGift, FiZap } from 'react-icons/fi';
+import { FiLock, FiGift, FiClock } from 'react-icons/fi';
 import { orderAPI } from '../services/api';
 import { clearCartState } from '../store/slices/cartSlice';
 
@@ -13,39 +13,23 @@ const CheckoutPage = () => {
   const { items, pricing } = useSelector((state) => state.cart);
   const { user } = useSelector((state) => state.auth);
 
-  // Address State
-  const [address, setAddress] = useState(
-    user?.addresses?.[0] || {
-      name: user?.name || '',
-      phone: user?.phone || '9876543210',
-      street: '42 Rose Blossom Boulevard',
-      city: 'Mumbai',
-      state: 'Maharashtra',
-      pincode: '400001',
-      country: 'India'
-    }
-  );
+  const defaultAddr = user?.addresses?.[0];
+  const [address, setAddress] = useState({
+    name: defaultAddr?.name || user?.name || '',
+    phone: defaultAddr?.phone || user?.phone || '',
+    street: defaultAddr?.street || '',
+    city: defaultAddr?.city || '',
+    state: defaultAddr?.state || '',
+    pincode: defaultAddr?.pincode || ''
+  });
 
   const [paymentMethod, setPaymentMethod] = useState('cod');
   const [pointsToRedeem, setPointsToRedeem] = useState(0);
   const [loading, setLoading] = useState(false);
 
-  const pointsDiscount = (pointsToRedeem / 100) * 10;
-  const grandTotal = Math.max(0, pricing.total - pointsDiscount);
-
-  const loadRazorpayScript = () => {
-    return new Promise((resolve) => {
-      if (window.Razorpay) {
-        resolve(true);
-        return;
-      }
-      const script = document.createElement('script');
-      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-      script.onload = () => resolve(true);
-      script.onerror = () => resolve(false);
-      document.body.appendChild(script);
-    });
-  };
+  // Preview only — final totals are ALWAYS calculated on the server
+  const pointsDiscountPreview = (pointsToRedeem / 100) * 10;
+  const estimatedTotal = Math.max(0, (pricing.total || 0) - pointsDiscountPreview);
 
   const handlePlaceOrder = async (e) => {
     e.preventDefault();
@@ -54,8 +38,12 @@ const CheckoutPage = () => {
       navigate('/login');
       return;
     }
-    setLoading(true);
+    if (items.length === 0) {
+      toast.error('Your cart is empty');
+      return;
+    }
 
+    setLoading(true);
     try {
       const { data } = await orderAPI.create({
         shippingAddress: address,
@@ -63,62 +51,7 @@ const CheckoutPage = () => {
         pointsToRedeem
       });
 
-      if (paymentMethod === 'razorpay') {
-        const isLoaded = await loadRazorpayScript();
-        if (!isLoaded || !window.Razorpay) {
-          toast.loading('Razorpay SDK offline — Verifying mock transaction...');
-          await orderAPI.verifyRazorpay({
-            orderId: data.order._id,
-            razorpayOrderId: data.razorpayOrderId || `order_mock_${Date.now()}`,
-            razorpayPaymentId: `pay_mock_${Date.now()}`,
-            razorpaySignature: `mock_sig_${Date.now()}`
-          });
-          toast.success('🎉 Razorpay Payment Verified & Order Confirmed!');
-          dispatch(clearCartState());
-          navigate(`/orders/${data.order._id}`);
-          return;
-        }
-
-        const options = {
-          key: data.razorpayKeyId || 'rzp_test_mock_key',
-          amount: Math.round(grandTotal * 100),
-          currency: 'INR',
-          name: 'LUMIÈRE Beauty Paris',
-          description: `Order #${data.order.orderNumber}`,
-          image: 'https://cdn-icons-png.flaticon.com/512/3135/3135715.png',
-          order_id: data.razorpayOrderId,
-          handler: async (response) => {
-            try {
-              await orderAPI.verifyRazorpay({
-                orderId: data.order._id,
-                razorpayOrderId: response.razorpay_order_id,
-                razorpayPaymentId: response.razorpay_payment_id,
-                razorpaySignature: response.razorpay_signature
-              });
-              toast.success('🎉 Payment Verified & Order Confirmed!');
-              dispatch(clearCartState());
-              navigate(`/orders/${data.order._id}`);
-            } catch (err) {
-              toast.error(err.response?.data?.message || 'Payment verification failed');
-            }
-          },
-          prefill: {
-            name: address.name,
-            email: user.email,
-            contact: address.phone
-          },
-          theme: {
-            color: '#1b2a4a'
-          }
-        };
-
-        const rzp = new window.Razorpay(options);
-        rzp.open();
-        setLoading(false);
-        return;
-      }
-
-      toast.success('🎉 Order Placed Successfully!');
+      toast.success(`Order #${data.order.orderNumber} placed — pending payment!`);
       dispatch(clearCartState());
       navigate(`/orders/${data.order._id}`);
     } catch (err) {
@@ -127,6 +60,23 @@ const CheckoutPage = () => {
       setLoading(false);
     }
   };
+
+  if (items.length === 0) {
+    return (
+      <div className="min-h-screen bg-[#faf8f5] pt-28 pb-20 flex items-center justify-center px-4">
+        <div className="bg-white p-10 rounded-3xl border border-cream text-center max-w-md w-full shadow-sm">
+          <h2 className="font-serif text-2xl font-bold text-navy mb-2">Your cart is empty</h2>
+          <p className="text-xs text-gray-500 mb-6">Add some beauty products before checking out.</p>
+          <Link
+            to="/products"
+            className="inline-block px-6 py-3 bg-navy text-cream font-bold text-xs uppercase tracking-wider rounded-full hover:bg-rose-dark transition"
+          >
+            Browse Products
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#faf8f5] pt-24 pb-20">
@@ -181,6 +131,17 @@ const CheckoutPage = () => {
                     type="text"
                     value={address.city}
                     onChange={(e) => setAddress({ ...address, city: e.target.value })}
+                    required
+                    className="w-full px-3 py-2 border border-cream rounded-lg focus:outline-none focus:border-navy"
+                  />
+                </div>
+                <div>
+                  <label className="block text-gray-500 font-semibold mb-1">State</label>
+                  <input
+                    type="text"
+                    value={address.state}
+                    onChange={(e) => setAddress({ ...address, state: e.target.value })}
+                    required
                     className="w-full px-3 py-2 border border-cream rounded-lg focus:outline-none focus:border-navy"
                   />
                 </div>
@@ -190,6 +151,7 @@ const CheckoutPage = () => {
                     type="text"
                     value={address.pincode}
                     onChange={(e) => setAddress({ ...address, pincode: e.target.value })}
+                    required
                     className="w-full px-3 py-2 border border-cream rounded-lg focus:outline-none focus:border-navy"
                   />
                 </div>
@@ -233,15 +195,18 @@ const CheckoutPage = () => {
                       onChange={() => setPaymentMethod('razorpay')}
                       className="accent-navy"
                     />
-                    <span className="font-bold text-xs text-navy">Razorpay (UPI, NetBanking, Cards)</span>
+                    <span className="font-bold text-xs text-navy">Razorpay (Test Mode — coming in Phase 5)</span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <FiZap className="w-4 h-4 text-blue-600" />
-                    <span className="text-[10px] bg-blue-100 text-blue-800 font-bold px-2 py-0.5 rounded-full">
-                      Test Mode
+                    <FiClock className="w-4 h-4 text-amber-600" />
+                    <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded-full">
+                      Pending Payment
                     </span>
                   </div>
                 </label>
+                <p className="text-[11px] text-gray-500 px-1">
+                  All new orders are saved as <strong>Pending Payment</strong>. Online payment will be turned on in Phase 5.
+                </p>
               </div>
             </div>
 
@@ -265,7 +230,7 @@ const CheckoutPage = () => {
                   className="w-full accent-rose"
                 />
                 <p className="text-xs text-rose-dark font-bold mt-1">
-                  Redeeming {pointsToRedeem} pts → Extra ₹{pointsDiscount} Off
+                  Redeeming {pointsToRedeem} pts → Extra ₹{pointsDiscountPreview} Off
                 </p>
               </div>
             )}
@@ -302,16 +267,17 @@ const CheckoutPage = () => {
                 <span>GST Tax (18%)</span>
                 <span>₹{pricing.taxAmount?.toFixed(2)}</span>
               </div>
-              {pointsDiscount > 0 && (
+              {pointsDiscountPreview > 0 && (
                 <div className="flex justify-between text-rose-dark font-bold">
                   <span>Points Discount</span>
-                  <span>-₹{pointsDiscount}</span>
+                  <span>-₹{pointsDiscountPreview}</span>
                 </div>
               )}
               <div className="flex justify-between font-serif text-xl font-bold text-navy pt-2 border-t">
-                <span>Final Total</span>
-                <span>₹{grandTotal.toFixed(2)}</span>
+                <span>Estimated Total</span>
+                <span>₹{estimatedTotal.toFixed(2)}</span>
               </div>
+              <p className="text-[10px] text-gray-400">Final prices and totals are calculated on the server.</p>
             </div>
 
             <button

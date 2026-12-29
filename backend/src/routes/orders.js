@@ -1,7 +1,6 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
-const crypto = require('crypto');
-const Razorpay = require('razorpay');
 const Order = require('../models/Order');
 const Product = require('../models/Product');
 const User = require('../models/User');
@@ -11,11 +10,6 @@ const AuditLog = require('../models/AuditLog');
 const { protect, adminOnly, adminKey } = require('../middleware/auth');
 const { orderLimiter } = require('../middleware/rateLimiter');
 const { sendOrderConfirmation, sendOrderStatusUpdate } = require('../services/emailService');
-
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID || 'rzp_test_mock_key',
-  key_secret: process.env.RAZORPAY_KEY_SECRET || 'rzp_test_mock_secret'
-});
 
 // Helper to validate status transitions
 const validTransitions = {
@@ -29,10 +23,43 @@ const validTransitions = {
   refunded: []
 };
 
+const validateShippingAddress = (addr) => {
+  if (!addr || typeof addr !== 'object') {
+    return 'Shipping address is required';
+  }
+  const requiredFields = ['name', 'phone', 'street', 'city', 'state', 'pincode'];
+  for (const field of requiredFields) {
+    if (!addr[field] || typeof addr[field] !== 'string' || !addr[field].trim()) {
+      return `Shipping address '${field}' is required`;
+    }
+  }
+  return null;
+};
+
 // @route   POST /api/orders
+// Calculates ALL prices and totals strictly on the server from DB product prices.
+// No payment is processed in Phase 3: every new order starts as "pending" / payment "pending".
 router.post('/', protect, orderLimiter, async (req, res, next) => {
   try {
-    const { shippingAddress, paymentMethod = 'cod', pointsToRedeem = 0 } = req.body;
+    const { shippingAddress, paymentMethod = 'cod', pointsToRedeem = 0 } = req.body || {};
+
+    const allowedMethods = ['cod', 'razorpay', 'upi'];
+    if (!allowedMethods.includes(paymentMethod)) {
+      return res.status(400).json({ success: false, message: `Unsupported payment method: ${paymentMethod}` });
+    }
+
+    const addressError = validateShippingAddress(shippingAddress);
+    if (addressError) {
+      return res.status(400).json({ success: false, message: addressError });
+    }
+
+    const parsedPoints = Number(pointsToRedeem);
+    if (!Number.isInteger(parsedPoints) || parsedPoints < 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'pointsToRedeem must be a non-negative whole number'
+      });
+    }
 
     const user = await User.findById(req.user._id).populate('cart.product');
     if (!user.cart || user.cart.length === 0) {
@@ -42,25 +69,43 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
     const orderItems = [];
     let subtotal = 0;
 
-    // Validate items & stock
+    // Validate every cart item against live DB product data and build purchase-time snapshot
     for (const item of user.cart) {
       const product = item.product;
       if (!product || !product.isActive) {
-        return res.status(400).json({ success: false, message: `Product ${product ? product.name : 'item'} is no longer available` });
-      }
-
-      const variant = product.variants.find((v) => v.sku === item.variantSku) || product.variants[0];
-      if (!variant || variant.stock < item.quantity) {
         return res.status(400).json({
           success: false,
-          message: `Insufficient stock for ${product.name} (${variant ? variant.name : ''}). Available: ${variant ? variant.stock : 0}`
+          message: `Product '${product ? product.name : 'item'}' is no longer available`
+        });
+      }
+
+      if (!Number.isInteger(item.quantity) || item.quantity < 1) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid quantity for ${product.name}`
+        });
+      }
+
+      const variant = product.variants.find((v) => v.sku === item.variantSku && v.isActive !== false);
+      if (!variant) {
+        return res.status(400).json({
+          success: false,
+          message: `Selected variant for ${product.name} is no longer available`
+        });
+      }
+
+      if (variant.stock < item.quantity) {
+        return res.status(400).json({
+          success: false,
+          message: `Insufficient stock for ${product.name} (${variant.name}). Available: ${variant.stock}`
         });
       }
 
       const unitPrice = variant.salePrice > 0 ? variant.salePrice : variant.price;
-      const itemSubtotal = unitPrice * item.quantity;
+      const itemSubtotal = Number((unitPrice * item.quantity).toFixed(2));
       subtotal += itemSubtotal;
 
+      // Purchase-time snapshot (stays unchanged even if product is later edited)
       orderItems.push({
         product: product._id,
         variant: {
@@ -77,15 +122,21 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
       });
     }
 
-    // Pricing calculation
+    // Server-side pricing calculation
+    subtotal = Number(subtotal.toFixed(2));
     const shippingFee = subtotal >= 999 ? 0 : 99;
     const taxAmount = Number((subtotal * 0.18).toFixed(2)); // 18% GST
 
     let couponDiscount = 0;
     let couponCode = '';
-    if (user.appliedCoupon) {
+    if (user.appliedCoupon?.code) {
       const coupon = await Coupon.findOne({ code: user.appliedCoupon.code, isActive: true });
-      if (coupon && new Date(coupon.expiresAt) > new Date() && subtotal >= coupon.minOrderValue) {
+      if (
+        coupon &&
+        new Date(coupon.expiresAt) > new Date() &&
+        coupon.usedCount < coupon.usageLimit &&
+        subtotal >= coupon.minOrderValue
+      ) {
         couponCode = coupon.code;
         if (coupon.type === 'percentage') {
           couponDiscount = (subtotal * coupon.value) / 100;
@@ -95,76 +146,70 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
         } else {
           couponDiscount = coupon.value;
         }
-        // Increment coupon count
-        await Coupon.updateOne({ _id: coupon._id }, { $inc: { usedCount: 1 }, $push: { usedBy: user._id } });
+        couponDiscount = Number(couponDiscount.toFixed(2));
+        await Coupon.updateOne(
+          { _id: coupon._id },
+          { $inc: { usedCount: 1 }, $push: { usedBy: user._id } }
+        );
       }
     }
 
     // Redeem Loyalty Points (100 pts = ₹10)
-    const pointsRedeemed = Math.min(pointsToRedeem, user.points);
-    const pointsDiscount = (pointsRedeemed / 100) * 10;
+    const pointsRedeemed = Math.min(parsedPoints, Math.max(0, user.points || 0));
+    const pointsDiscount = Number(((pointsRedeemed / 100) * 10).toFixed(2));
     if (pointsRedeemed > 0) {
       user.points -= pointsRedeemed;
     }
 
-    const totalDiscount = couponDiscount + pointsDiscount;
-    const total = Math.max(0, subtotal + shippingFee + taxAmount - totalDiscount);
+    const totalDiscount = Number((couponDiscount + pointsDiscount).toFixed(2));
+    const total = Number(Math.max(0, subtotal + shippingFee + taxAmount - totalDiscount).toFixed(2));
 
     // Calculate earned loyalty points (1 point per ₹10 spent on final total)
     const pointsEarned = Math.floor(total / 10);
 
-    // Handle Payment (Razorpay / COD / UPI)
-    const allowedMethods = ['cod', 'razorpay', 'upi'];
-    if (!allowedMethods.includes(paymentMethod)) {
-      return res.status(400).json({ success: false, message: `Unsupported payment method: ${paymentMethod}` });
-    }
+    // Phase 3: No payments yet — every new order stays "pending" / payment "pending"
+    const sanitizedAddress = {
+      name: shippingAddress.name.trim(),
+      phone: shippingAddress.phone.trim(),
+      street: shippingAddress.street.trim(),
+      city: shippingAddress.city.trim(),
+      state: shippingAddress.state.trim(),
+      pincode: shippingAddress.pincode.trim()
+    };
 
-    let paymentStatus = 'pending';
-    let razorpayOrderId = '';
-    let razorpayKeyId = process.env.RAZORPAY_KEY_ID || 'rzp_test_mock_key';
-
-    if (paymentMethod === 'razorpay') {
-      try {
-        const rzpOrder = await razorpay.orders.create({
-          amount: Math.round(total * 100), // amount in paise
-          currency: 'INR',
-          receipt: `receipt_${Date.now()}`
-        });
-        razorpayOrderId = rzpOrder.id;
-      } catch (rzpErr) {
-        console.warn('⚠️ Razorpay order creation fallback:', rzpErr.message);
-        razorpayOrderId = `order_mock_${Date.now()}`;
-      }
-    }
-
-    // Create Order
     const order = new Order({
       user: user._id,
       items: orderItems,
-      shippingAddress,
+      shippingAddress: sanitizedAddress,
       pricing: {
-        subtotal: Number(subtotal.toFixed(2)),
+        subtotal,
         shippingFee,
         taxAmount,
-        discountAmount: Number(totalDiscount.toFixed(2)),
+        discountAmount: totalDiscount,
         couponCode,
-        couponDiscount: Number(couponDiscount.toFixed(2)),
+        couponDiscount,
         pointsRedeemed,
-        pointsDiscount: Number(pointsDiscount.toFixed(2)),
-        total: Number(total.toFixed(2))
+        pointsDiscount,
+        total
       },
       status: 'pending',
+      statusHistory: [
+        {
+          status: 'pending',
+          note: 'Order placed — pending payment',
+          updatedBy: 'Customer'
+        }
+      ],
       payment: {
         method: paymentMethod,
-        status: paymentStatus,
-        razorpayOrderId
+        status: 'pending'
       },
       pointsEarned
     });
 
     await order.save();
 
-    // Deduct stock atomically and update totalSold
+    // Update stock & totalSold (atomic reservation + expiry will be added in Phase 6)
     for (const item of orderItems) {
       await Product.updateOne(
         { _id: item.product, 'variants.sku': item.variant.sku },
@@ -183,67 +228,21 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
     user.pointsToRedeem = 0;
     await user.save();
 
-    // Send confirmation email
+    // Send confirmation email & notification
     sendOrderConfirmation(user, order);
 
-    // Create user notification
     await Notification.create({
       user: user._id,
       type: 'order',
-      title: 'Order Placed Successfully! 🎉',
-      message: `Your order #${order.orderNumber} for ₹${order.pricing.total} has been confirmed.`,
-      link: `/orders`
+      title: 'Order Placed — Pending Payment',
+      message: `Your order #${order.orderNumber} for ₹${order.pricing.total.toFixed(2)} has been created and is pending payment.`,
+      link: `/orders/${order._id}`
     });
 
     res.status(201).json({
       success: true,
-      order,
-      razorpayOrderId,
-      razorpayKeyId
+      order
     });
-  } catch (err) {
-    next(err);
-  }
-});
-
-// @route   POST /api/orders/verify-razorpay
-router.post('/verify-razorpay', protect, async (req, res, next) => {
-  try {
-    const { orderId, razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
-    const order = await Order.findById(orderId);
-
-    if (!order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    const secret = process.env.RAZORPAY_KEY_SECRET || 'rzp_test_mock_secret';
-    const body = `${razorpayOrderId}|${razorpayPaymentId}`;
-    const expectedSignature = crypto.createHmac('sha256', secret).update(body.toString()).digest('hex');
-
-    const isMock = razorpaySignature?.startsWith('mock_sig_') || razorpayOrderId?.startsWith('order_mock_');
-    const isValid = expectedSignature === razorpaySignature || isMock;
-
-    if (!isValid) {
-      order.payment.status = 'failed';
-      await order.save();
-      return res.status(400).json({ success: false, message: 'Invalid payment signature verification' });
-    }
-
-    order.payment.status = 'paid';
-    order.payment.paidAt = Date.now();
-    order.payment.razorpayOrderId = razorpayOrderId;
-    order.payment.razorpayPaymentId = razorpayPaymentId;
-    order.payment.razorpaySignature = razorpaySignature;
-    order.status = 'confirmed';
-    order.statusHistory.push({
-      status: 'confirmed',
-      note: 'Razorpay payment verified successfully',
-      updatedBy: 'Razorpay System'
-    });
-
-    await order.save();
-
-    res.json({ success: true, message: 'Payment verified and order confirmed', order });
   } catch (err) {
     next(err);
   }
@@ -255,6 +254,7 @@ router.get('/', protect, async (req, res, next) => {
     const { status, dateFrom, dateTo, search, page = 1, limit = 10 } = req.query;
     const isCustomer = req.user.role === 'customer';
 
+    // Customers can strictly see only their own orders
     const query = isCustomer ? { user: req.user._id } : {};
 
     if (status) query.status = status;
@@ -264,11 +264,13 @@ router.get('/', protect, async (req, res, next) => {
       if (dateTo) query.createdAt.$lte = new Date(dateTo);
     }
     if (search) {
-      query.$or = [{ orderNumber: new RegExp(search, 'i') }, { 'shippingAddress.name': new RegExp(search, 'i') }];
+      const safe = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(safe, 'i');
+      query.$or = [{ orderNumber: regex }, { 'shippingAddress.name': regex }];
     }
 
-    const pageNum = parseInt(page, 10);
-    const limitNum = parseInt(limit, 10);
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 50);
     const skip = (pageNum - 1) * limitNum;
 
     const [orders, total] = await Promise.all([
@@ -293,7 +295,7 @@ router.get('/', protect, async (req, res, next) => {
 });
 
 // @route   GET /api/orders/admin/export
-router.get('/admin/export', protect, adminOnly, async (req, res, next) => {
+router.get('/admin/export', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
     const orders = await Order.find().populate('user', 'name email').sort({ createdAt: -1 });
 
@@ -313,6 +315,10 @@ router.get('/admin/export', protect, adminOnly, async (req, res, next) => {
 // @route   GET /api/orders/:id
 router.get('/:id', protect, async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid order ID' });
+    }
+
     const order = await Order.findById(req.params.id)
       .populate('user', 'name email phone avatar')
       .populate('items.product', 'name slug images brand');
@@ -334,6 +340,10 @@ router.get('/:id', protect, async (req, res, next) => {
 // @route   PUT /api/orders/:id/status
 router.put('/:id/status', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid order ID' });
+    }
+
     const { status, note = '', trackingNumber, carrier } = req.body;
     const order = await Order.findById(req.params.id).populate('user');
 
@@ -368,7 +378,6 @@ router.put('/:id/status', protect, adminOnly, adminKey, async (req, res, next) =
       order.payment.status = 'paid';
       order.payment.paidAt = Date.now();
 
-      // Award loyalty points to user
       if (order.user && order.pointsEarned > 0) {
         await User.updateOne({ _id: order.user._id }, { $inc: { points: order.pointsEarned } });
       }
@@ -383,7 +392,7 @@ router.put('/:id/status', protect, adminOnly, adminKey, async (req, res, next) =
         type: 'order',
         title: `Order Status Updated: ${status.toUpperCase()}`,
         message: `Your order #${order.orderNumber} is now ${status.replace('_', ' ')}.`,
-        link: `/orders`
+        link: `/orders/${order._id}`
       });
     }
 
@@ -406,7 +415,11 @@ router.put('/:id/status', protect, adminOnly, adminKey, async (req, res, next) =
 // @route   POST /api/orders/:id/cancel
 router.post('/:id/cancel', protect, async (req, res, next) => {
   try {
-    const { reason = 'Cancelled by customer' } = req.body;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid order ID' });
+    }
+
+    const { reason = 'Cancelled by customer' } = req.body || {};
     const order = await Order.findById(req.params.id);
 
     if (!order) {

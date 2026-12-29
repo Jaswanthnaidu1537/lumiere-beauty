@@ -151,14 +151,12 @@ describe('✨ Lumière Beauty API Integration Tests', () => {
     expect(res.body.order.orderNumber).toBeDefined();
   });
 
-  test('POST /api/orders — Place Razorpay Order & Verify Signature', async () => {
-    // Add item to cart first
+  test('POST /api/orders — Place pending order (no payment processed yet)', async () => {
     await request(app)
       .post('/api/cart')
       .set('Authorization', `Bearer ${userToken}`)
       .send({ productId, variantSku, quantity: 1 });
 
-    // Create Razorpay Order
     const orderRes = await request(app)
       .post('/api/orders')
       .set('Authorization', `Bearer ${userToken}`)
@@ -169,8 +167,7 @@ describe('✨ Lumière Beauty API Integration Tests', () => {
           street: '42 Rose Blossom Boulevard',
           city: 'Mumbai',
           state: 'Maharashtra',
-          pincode: '400001',
-          country: 'India'
+          pincode: '400001'
         },
         paymentMethod: 'razorpay',
         pointsToRedeem: 0
@@ -178,22 +175,7 @@ describe('✨ Lumière Beauty API Integration Tests', () => {
 
     expect(orderRes.statusCode).toBe(201);
     expect(orderRes.body.success).toBe(true);
-    expect(orderRes.body.razorpayOrderId).toBeDefined();
-
-    // Verify Razorpay Payment Signature
-    const verifyRes = await request(app)
-      .post('/api/orders/verify-razorpay')
-      .set('Authorization', `Bearer ${userToken}`)
-      .send({
-        orderId: orderRes.body.order._id,
-        razorpayOrderId: orderRes.body.razorpayOrderId,
-        razorpayPaymentId: `pay_test_${Date.now()}`,
-        razorpaySignature: `mock_sig_${Date.now()}`
-      });
-
-    expect(verifyRes.statusCode).toBe(200);
-    expect(verifyRes.body.success).toBe(true);
-    expect(verifyRes.body.order.payment.status).toBe('paid');
-    expect(verifyRes.body.order.status).toBe('confirmed');
+    expect(orderRes.body.order.status).toBe('pending');
+    expect(orderRes.body.order.payment.status).toBe('pending');
   });
 });
