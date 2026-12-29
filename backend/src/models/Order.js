@@ -76,12 +76,17 @@ const orderSchema = new mongoose.Schema(
     notes: { type: String, default: '' },
     cancelReason: { type: String, default: '' },
     refundStatus: { type: String, default: 'none' },
-    pointsEarned: { type: Number, default: 0 }
+    pointsEarned: { type: Number, default: 0 },
+    stockReserved: { type: Boolean, default: false },
+    stockReleased: { type: Boolean, default: false },
+    stockReleasedAt: { type: Date, default: null },
+    reservationExpiresAt: { type: Date, default: null }
   },
   { timestamps: true }
 );
 
 orderSchema.index({ user: 1, status: 1, createdAt: -1 });
+orderSchema.index({ status: 1, 'payment.status': 1, reservationExpiresAt: 1 });
 
 orderSchema.pre('save', function () {
   if (!this.orderNumber) {

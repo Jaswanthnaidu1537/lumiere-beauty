@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const Order = require('../models/Order');
-const Product = require('../models/Product');
 const Notification = require('../models/Notification');
+const { releaseOrderStockOnce } = require('./stockService');
 
 const DEMO_LABEL = 'Demo payment, no real money';
 
@@ -70,21 +70,13 @@ const createPaymentSession = async (order) => {
   };
 };
 
-const restoreOrderStock = async (order) => {
-  for (const item of order.items || []) {
-    await Product.updateOne(
-      { _id: item.product, 'variants.sku': item.variant?.sku },
-      { $inc: { 'variants.$.stock': item.quantity, totalSold: -item.quantity } }
-    );
-  }
-};
-
 /**
  * Processes a demo payment atomically so:
  * - Only the order's owner can act on it
- * - Only pending orders with pending payment can be processed
+ * - Only pending, non-expired orders with pending payment can be paid
+ * - Late payments on expired orders NEVER mark them paid (stock is released once instead)
+ * - Failure/cancel restores reserved stock EXACTLY ONCE
  * - Repeated/simultaneous requests can NEVER process the same order twice
- * - Amount always comes from the server-saved order.pricing.total
  */
 const processMockPayment = async ({ orderId, userId, outcome }) => {
   if (!isMockPaymentAllowed()) {
@@ -96,67 +88,122 @@ const processMockPayment = async ({ orderId, userId, outcome }) => {
   }
 
   const now = new Date();
-  let update;
 
   if (outcome === 'success') {
-    update = {
-      $set: {
-        status: 'confirmed',
-        'payment.method': 'mock',
-        'payment.status': 'paid',
-        'payment.isDemo': true,
-        'payment.mockPaymentId': `demo_pay_${crypto.randomUUID()}`,
-        'payment.failureReason': '',
-        'payment.paidAt': now
+    // Atomic guard: MUST still be pending AND within the 15-minute reservation window
+    const paidOrder = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        user: userId,
+        status: 'pending',
+        'payment.status': 'pending',
+        $or: [
+          { reservationExpiresAt: null },
+          { reservationExpiresAt: { $gt: now } }
+        ]
       },
-      $push: {
-        statusHistory: {
+      {
+        $set: {
           status: 'confirmed',
-          note: `${DEMO_LABEL} — simulated success`,
-          updatedBy: 'Demo Payment Service',
-          timestamp: now
+          reservationExpiresAt: null, // keep reduced stock permanently
+          'payment.method': 'mock',
+          'payment.status': 'paid',
+          'payment.isDemo': true,
+          'payment.mockPaymentId': `demo_pay_${crypto.randomUUID()}`,
+          'payment.failureReason': '',
+          'payment.paidAt': now
+        },
+        $push: {
+          statusHistory: {
+            status: 'confirmed',
+            note: `${DEMO_LABEL} — simulated success`,
+            updatedBy: 'Demo Payment Service',
+            timestamp: now
+          }
         }
-      }
-    };
-  } else {
-    const reason =
-      outcome === 'cancel'
-        ? `${DEMO_LABEL} — cancelled by user`
-        : `${DEMO_LABEL} — simulated failure`;
-
-    update = {
-      $set: {
-        status: 'cancelled',
-        cancelReason: reason,
-        'payment.method': 'mock',
-        'payment.status': 'failed',
-        'payment.isDemo': true,
-        'payment.failureReason': reason
       },
-      $push: {
-        statusHistory: {
-          status: 'cancelled',
-          note: reason,
-          updatedBy: 'Demo Payment Service',
-          timestamp: now
-        }
+      { returnDocument: 'after' }
+    );
+
+    if (!paidOrder) {
+      const existing = await Order.findById(orderId);
+      if (!existing) {
+        return { statusCode: 404, success: false, message: 'Order not found' };
       }
+      if (existing.user.toString() !== userId.toString()) {
+        return { statusCode: 403, success: false, message: 'You can only pay for your own orders' };
+      }
+      // If reservation window expired, release stock exactly once and refuse late payment
+      if (
+        existing.status === 'pending' &&
+        existing.payment?.status === 'pending' &&
+        existing.reservationExpiresAt &&
+        existing.reservationExpiresAt <= now
+      ) {
+        await releaseOrderStockOnce({
+          orderId: existing._id,
+          newStatus: 'cancelled',
+          paymentStatus: 'failed',
+          paymentFailureReason: 'Payment window expired (15 minutes)',
+          reason: 'Auto-cancelled: 15-minute payment reservation expired before payment arrived',
+          updatedBy: 'Demo Payment Service',
+          allowedStatuses: ['pending'],
+          requirePendingPayment: true,
+          requireExpiredAt: now,
+          isDemo: true
+        });
+        return {
+          statusCode: 409,
+          success: false,
+          message: 'Payment window expired (15 minutes). This order has been cancelled and stock was released.'
+        };
+      }
+
+      return {
+        statusCode: 409,
+        success: false,
+        message: `This order is already '${existing.status}' (payment: '${existing.payment?.status}') and cannot be processed again.`
+      };
+    }
+
+    await Notification.create({
+      user: paidOrder.user,
+      type: 'order',
+      title: 'Demo Payment Succeeded',
+      message: `Order #${paidOrder.orderNumber} (₹${paidOrder.pricing.total.toFixed(2)}) — ${DEMO_LABEL} (success).`,
+      link: `/orders/${paidOrder._id}`
+    });
+
+    return {
+      statusCode: 200,
+      success: true,
+      isDemo: true,
+      label: DEMO_LABEL,
+      amount: paidOrder.pricing.total,
+      order: paidOrder
     };
   }
 
-  // Atomic conditional transition: prevents double-processing under concurrent requests
-  const updatedOrder = await Order.findOneAndUpdate(
-    {
-      _id: orderId,
-      user: userId,
-      status: 'pending',
-      'payment.status': 'pending'
-    },
-    update,
-    { returnDocument: 'after' }
-  );
+  // outcome === 'failure' or 'cancel': release stock EXACTLY ONCE atomically
+  const reason =
+    outcome === 'cancel'
+      ? `${DEMO_LABEL} — cancelled by user`
+      : `${DEMO_LABEL} — simulated failure`;
 
-  if (!updatedOrder) {
+  const cancelledOrder = await releaseOrderStockOnce({
+    orderId,
+    userId,
+    newStatus: 'cancelled',
+    paymentStatus: 'failed',
+    paymentFailureReason: reason,
+    reason,
+    updatedBy: 'Demo Payment Service',
+    allowedStatuses: ['pending'],
+    requirePendingPayment: true,
+    isDemo: true
+  });
+
+  if (!cancelledOrder) {
     const existing = await Order.findById(orderId);
     if (!existing) {
       return { statusCode: 404, success: false, message: 'Order not found' };
@@ -171,23 +218,12 @@ const processMockPayment = async ({ orderId, userId, outcome }) => {
     };
   }
 
-  if (outcome === 'failure' || outcome === 'cancel') {
-    await restoreOrderStock(updatedOrder);
-  }
-
-  const notifTitle =
-    outcome === 'success'
-      ? 'Demo Payment Succeeded'
-      : outcome === 'cancel'
-      ? 'Demo Payment Cancelled'
-      : 'Demo Payment Failed';
-
   await Notification.create({
-    user: updatedOrder.user,
+    user: cancelledOrder.user,
     type: 'order',
-    title: notifTitle,
-    message: `Order #${updatedOrder.orderNumber} (₹${updatedOrder.pricing.total.toFixed(2)}) — ${DEMO_LABEL} (${outcome}).`,
-    link: `/orders/${updatedOrder._id}`
+    title: outcome === 'cancel' ? 'Demo Payment Cancelled' : 'Demo Payment Failed',
+    message: `Order #${cancelledOrder.orderNumber} (₹${cancelledOrder.pricing.total.toFixed(2)}) — ${DEMO_LABEL} (${outcome}).`,
+    link: `/orders/${cancelledOrder._id}`
   });
 
   return {
@@ -195,8 +231,8 @@ const processMockPayment = async ({ orderId, userId, outcome }) => {
     success: true,
     isDemo: true,
     label: DEMO_LABEL,
-    amount: updatedOrder.pricing.total,
-    order: updatedOrder
+    amount: cancelledOrder.pricing.total,
+    order: cancelledOrder
   };
 };
 

@@ -3,9 +3,22 @@ const Order = require('../models/Order');
 const Product = require('../models/Product');
 const User = require('../models/User');
 const { sendLowStockAlert, sendOrderStatusUpdate, sendDailySummaryReport, sendReviewReminderEmail } = require('../services/emailService');
+const { releaseOrderStockOnce, releaseExpiredReservations } = require('../services/stockService');
 
 const initScheduler = () => {
   console.log('⏰ Initializing Background Cron Scheduler...');
+
+  // 0. Every minute (* * * * *): Release expired 15-minute unpaid stock reservations
+  cron.schedule('* * * * *', async () => {
+    try {
+      const released = await releaseExpiredReservations();
+      if (released.length > 0) {
+        console.log(`🔄 Released stock for ${released.length} expired order reservation(s).`);
+      }
+    } catch (err) {
+      console.error('❌ Error in Reservation Timeout Cron Job:', err);
+    }
+  });
 
   // 1. Every day at midnight (0 0 * * *): Cancel pending orders older than 7 days
   cron.schedule('0 0 * * *', async () => {
@@ -15,25 +28,16 @@ const initScheduler = () => {
       const staleOrders = await Order.find({ status: 'pending', createdAt: { $lt: sevenDaysAgo } }).populate('user');
 
       for (const order of staleOrders) {
-        order.status = 'cancelled';
-        order.cancelReason = 'Auto-cancelled due to non-payment / pending timeout (7 days)';
-        order.statusHistory.push({
-          status: 'cancelled',
-          note: 'Auto-cancelled after 7 days pending',
-          updatedBy: 'System Scheduler'
+        const updated = await releaseOrderStockOnce({
+          orderId: order._id,
+          newStatus: 'cancelled',
+          reason: 'Auto-cancelled due to non-payment / pending timeout (7 days)',
+          updatedBy: 'System Scheduler',
+          allowedStatuses: ['pending']
         });
 
-        // Restore stock
-        for (const item of order.items) {
-          await Product.updateOne(
-            { _id: item.product, 'variants.sku': item.variant.sku },
-            { $inc: { 'variants.$.stock': item.quantity, totalSold: -item.quantity } }
-          );
-        }
-
-        await order.save();
-        if (order.user) {
-          await sendOrderStatusUpdate(order.user, order);
+        if (updated && order.user) {
+          await sendOrderStatusUpdate(order.user, updated);
         }
       }
     } catch (err) {

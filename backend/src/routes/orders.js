@@ -2,7 +2,6 @@ const express = require('express');
 const mongoose = require('mongoose');
 const router = express.Router();
 const Order = require('../models/Order');
-const Product = require('../models/Product');
 const User = require('../models/User');
 const Coupon = require('../models/Coupon');
 const Notification = require('../models/Notification');
@@ -11,6 +10,11 @@ const { protect, adminOnly, adminKey } = require('../middleware/auth');
 const { orderLimiter } = require('../middleware/rateLimiter');
 const { sendOrderConfirmation, sendOrderStatusUpdate } = require('../services/emailService');
 const { computeCouponDiscount, checkCouponEligibility } = require('../utils/couponUtils');
+const {
+  RESERVATION_TTL_MS,
+  reserveItemsStock,
+  releaseOrderStockOnce
+} = require('../services/stockService');
 
 // Helper to validate status transitions
 const validTransitions = {
@@ -22,6 +26,12 @@ const validTransitions = {
   delivered: ['refunded'],
   cancelled: [],
   refunded: []
+};
+
+const makeHttpError = (message, statusCode) => {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
 };
 
 const validateShippingAddress = (addr) => {
@@ -38,8 +48,8 @@ const validateShippingAddress = (addr) => {
 };
 
 // @route   POST /api/orders
-// Calculates ALL prices and totals strictly on the server from DB product prices.
-// No payment is processed in Phase 3: every new order starts as "pending" / payment "pending".
+// Calculates ALL prices on the server and reserves stock atomically inside a MongoDB transaction
+// so ALL items succeed or NONE do.
 router.post('/', protect, orderLimiter, async (req, res, next) => {
   try {
     const { shippingAddress, paymentMethod = 'cod', pointsToRedeem = 0 } = req.body || {};
@@ -62,141 +72,6 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
       });
     }
 
-    const user = await User.findById(req.user._id).populate('cart.product');
-    if (!user.cart || user.cart.length === 0) {
-      return res.status(400).json({ success: false, message: 'Cart is empty' });
-    }
-
-    const orderItems = [];
-    let subtotal = 0;
-
-    // Validate every cart item against live DB product data and build purchase-time snapshot
-    for (const item of user.cart) {
-      const product = item.product;
-      if (!product || !product.isActive) {
-        return res.status(400).json({
-          success: false,
-          message: `Product '${product ? product.name : 'item'}' is no longer available`
-        });
-      }
-
-      if (!Number.isInteger(item.quantity) || item.quantity < 1) {
-        return res.status(400).json({
-          success: false,
-          message: `Invalid quantity for ${product.name}`
-        });
-      }
-
-      const variant = product.variants.find((v) => v.sku === item.variantSku && v.isActive !== false);
-      if (!variant) {
-        return res.status(400).json({
-          success: false,
-          message: `Selected variant for ${product.name} is no longer available`
-        });
-      }
-
-      if (variant.stock < item.quantity) {
-        return res.status(400).json({
-          success: false,
-          message: `Insufficient stock for ${product.name} (${variant.name}). Available: ${variant.stock}`
-        });
-      }
-
-      const unitPrice = variant.salePrice > 0 ? variant.salePrice : variant.price;
-      const itemSubtotal = Number((unitPrice * item.quantity).toFixed(2));
-      subtotal += itemSubtotal;
-
-      // Purchase-time snapshot (stays unchanged even if product is later edited)
-      orderItems.push({
-        product: product._id,
-        variant: {
-          sku: variant.sku,
-          name: variant.name,
-          price: variant.price,
-          salePrice: variant.salePrice
-        },
-        productName: product.name,
-        productImage: product.images[0]?.url || '',
-        quantity: item.quantity,
-        unitPrice,
-        subtotal: itemSubtotal
-      });
-    }
-
-    // Server-side pricing calculation
-    subtotal = Number(subtotal.toFixed(2));
-    const shippingFee = subtotal >= 999 ? 0 : 99;
-    const taxAmount = Number((subtotal * 0.18).toFixed(2)); // 18% GST
-
-    let couponDiscount = 0;
-    let couponCode = '';
-    let claimedCouponId = null;
-
-    if (user.appliedCoupon?.code) {
-      const candidateCode = String(user.appliedCoupon.code).trim().toUpperCase();
-      const now = new Date();
-
-      // Atomic claim: prevents simultaneous orders from exceeding usageLimit OR perUserLimit
-      const claimedCoupon = await Coupon.findOneAndUpdate(
-        {
-          code: candidateCode,
-          isActive: true,
-          expiresAt: { $gt: now },
-          minOrderValue: { $lte: subtotal },
-          $expr: {
-            $and: [
-              { $lt: ['$usedCount', '$usageLimit'] },
-              {
-                $lt: [
-                  {
-                    $size: {
-                      $filter: {
-                        input: { $ifNull: ['$usedBy', []] },
-                        as: 'u',
-                        cond: { $eq: ['$$u', user._id] }
-                      }
-                    }
-                  },
-                  { $ifNull: ['$perUserLimit', 1] }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          $inc: { usedCount: 1 },
-          $push: { usedBy: user._id }
-        },
-        { returnDocument: 'after' }
-      );
-
-      if (!claimedCoupon) {
-        const existingCoupon = await Coupon.findOne({ code: candidateCode });
-        const reason =
-          checkCouponEligibility(existingCoupon, subtotal, user._id) ||
-          'Coupon is no longer available';
-        return res.status(400).json({ success: false, message: reason });
-      }
-
-      claimedCouponId = claimedCoupon._id;
-      couponCode = claimedCoupon.code;
-      couponDiscount = computeCouponDiscount(claimedCoupon, subtotal);
-    }
-
-    // Redeem Loyalty Points (100 pts = ₹10)
-    const pointsRedeemed = Math.min(parsedPoints, Math.max(0, user.points || 0));
-    const pointsDiscount = Number(((pointsRedeemed / 100) * 10).toFixed(2));
-    if (pointsRedeemed > 0) {
-      user.points -= pointsRedeemed;
-    }
-
-    const totalDiscount = Number((couponDiscount + pointsDiscount).toFixed(2));
-    const total = Number(Math.max(0, subtotal + shippingFee + taxAmount - totalDiscount).toFixed(2));
-
-    // Calculate earned loyalty points (1 point per ₹10 spent on final total)
-    const pointsEarned = Math.floor(total / 10);
-
-    // Phase 3: No payments yet — every new order stays "pending" / payment "pending"
     const sanitizedAddress = {
       name: shippingAddress.name.trim(),
       phone: shippingAddress.phone.trim(),
@@ -206,82 +81,209 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
       pincode: shippingAddress.pincode.trim()
     };
 
-    const order = new Order({
-      user: user._id,
-      items: orderItems,
-      shippingAddress: sanitizedAddress,
-      pricing: {
-        subtotal,
-        shippingFee,
-        taxAmount,
-        discountAmount: totalDiscount,
-        couponCode,
-        couponDiscount,
-        pointsRedeemed,
-        pointsDiscount,
-        total
-      },
-      status: 'pending',
-      statusHistory: [
-        {
-          status: 'pending',
-          note: 'Order placed — pending payment',
-          updatedBy: 'Customer'
-        }
-      ],
-      payment: {
-        method: paymentMethod,
-        status: 'pending'
-      },
-      pointsEarned
-    });
+    const session = await mongoose.startSession();
+    let createdOrder = null;
+    let userSnapshot = null;
 
     try {
-      await order.save();
-    } catch (saveErr) {
-      // Roll back claimed coupon if order failed to save
-      if (claimedCouponId) {
-        await Coupon.updateOne(
-          { _id: claimedCouponId },
-          { $inc: { usedCount: -1 }, $pop: { usedBy: 1 } }
-        );
-      }
-      throw saveErr;
-    }
-
-    // Update stock & totalSold (atomic reservation + expiry will be added in Phase 6)
-    for (const item of orderItems) {
-      await Product.updateOne(
-        { _id: item.product, 'variants.sku': item.variant.sku },
-        {
-          $inc: {
-            'variants.$.stock': -item.quantity,
-            totalSold: item.quantity
-          }
+      await session.withTransaction(async () => {
+        const user = await User.findById(req.user._id).populate('cart.product').session(session);
+        if (!user || !user.cart || user.cart.length === 0) {
+          throw makeHttpError('Cart is empty', 400);
         }
-      );
+
+        const orderItems = [];
+        let subtotal = 0;
+
+        // Validate every cart item against live DB product data and build purchase-time snapshot
+        for (const item of user.cart) {
+          const product = item.product;
+          if (!product || !product.isActive) {
+            throw makeHttpError(
+              `Product '${product ? product.name : 'item'}' is no longer available`,
+              400
+            );
+          }
+
+          if (!Number.isInteger(item.quantity) || item.quantity < 1) {
+            throw makeHttpError(`Invalid quantity for ${product.name}`, 400);
+          }
+
+          const variant = product.variants.find(
+            (v) => v.sku === item.variantSku && v.isActive !== false
+          );
+          if (!variant) {
+            throw makeHttpError(`Selected variant for ${product.name} is no longer available`, 400);
+          }
+
+          if (variant.stock < item.quantity) {
+            throw makeHttpError(
+              `Insufficient stock for ${product.name} (${variant.name}). Available: ${variant.stock}`,
+              400
+            );
+          }
+
+          const unitPrice = variant.salePrice > 0 ? variant.salePrice : variant.price;
+          const itemSubtotal = Number((unitPrice * item.quantity).toFixed(2));
+          subtotal += itemSubtotal;
+
+          orderItems.push({
+            product: product._id,
+            variant: {
+              sku: variant.sku,
+              name: variant.name,
+              price: variant.price,
+              salePrice: variant.salePrice
+            },
+            productName: product.name,
+            productImage: product.images[0]?.url || '',
+            quantity: item.quantity,
+            unitPrice,
+            subtotal: itemSubtotal
+          });
+        }
+
+        // Atomically reserve stock for ALL items inside this transaction (all or nothing)
+        await reserveItemsStock(orderItems, session);
+
+        // Server-side pricing calculation
+        subtotal = Number(subtotal.toFixed(2));
+        const shippingFee = subtotal >= 999 ? 0 : 99;
+        const taxAmount = Number((subtotal * 0.18).toFixed(2)); // 18% GST
+
+        let couponDiscount = 0;
+        let couponCode = '';
+
+        if (user.appliedCoupon?.code) {
+          const candidateCode = String(user.appliedCoupon.code).trim().toUpperCase();
+          const now = new Date();
+
+          // Atomic coupon claim inside the SAME transaction
+          const claimedCoupon = await Coupon.findOneAndUpdate(
+            {
+              code: candidateCode,
+              isActive: true,
+              expiresAt: { $gt: now },
+              minOrderValue: { $lte: subtotal },
+              $expr: {
+                $and: [
+                  { $lt: ['$usedCount', '$usageLimit'] },
+                  {
+                    $lt: [
+                      {
+                        $size: {
+                          $filter: {
+                            input: { $ifNull: ['$usedBy', []] },
+                            as: 'u',
+                            cond: { $eq: ['$$u', user._id] }
+                          }
+                        }
+                      },
+                      { $ifNull: ['$perUserLimit', 1] }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              $inc: { usedCount: 1 },
+              $push: { usedBy: user._id }
+            },
+            { session, returnDocument: 'after' }
+          );
+
+          if (!claimedCoupon) {
+            const existingCoupon = await Coupon.findOne({ code: candidateCode }).session(session);
+            const reason =
+              checkCouponEligibility(existingCoupon, subtotal, user._id) ||
+              'Coupon is no longer available';
+            throw makeHttpError(reason, 400);
+          }
+
+          couponCode = claimedCoupon.code;
+          couponDiscount = computeCouponDiscount(claimedCoupon, subtotal);
+        }
+
+        // Redeem Loyalty Points (100 pts = ₹10)
+        const pointsRedeemed = Math.min(parsedPoints, Math.max(0, user.points || 0));
+        const pointsDiscount = Number(((pointsRedeemed / 100) * 10).toFixed(2));
+        if (pointsRedeemed > 0) {
+          user.points -= pointsRedeemed;
+        }
+
+        const totalDiscount = Number((couponDiscount + pointsDiscount).toFixed(2));
+        const total = Number(Math.max(0, subtotal + shippingFee + taxAmount - totalDiscount).toFixed(2));
+        const pointsEarned = Math.floor(total / 10);
+
+        // Online/demo orders hold reserved stock for 15 minutes before auto-release
+        const reservationExpiresAt =
+          paymentMethod === 'cod' ? null : new Date(Date.now() + RESERVATION_TTL_MS);
+
+        const order = new Order({
+          user: user._id,
+          items: orderItems,
+          shippingAddress: sanitizedAddress,
+          pricing: {
+            subtotal,
+            shippingFee,
+            taxAmount,
+            discountAmount: totalDiscount,
+            couponCode,
+            couponDiscount,
+            pointsRedeemed,
+            pointsDiscount,
+            total
+          },
+          status: 'pending',
+          statusHistory: [
+            {
+              status: 'pending',
+              note:
+                paymentMethod === 'cod'
+                  ? 'Order placed — Cash on Delivery'
+                  : 'Order placed — pending payment (stock reserved for 15 minutes)',
+              updatedBy: 'Customer'
+            }
+          ],
+          payment: {
+            method: paymentMethod,
+            status: 'pending'
+          },
+          pointsEarned,
+          stockReserved: true,
+          stockReleased: false,
+          reservationExpiresAt
+        });
+
+        await order.save({ session });
+
+        // Clear cart & saved state atomically inside the SAME transaction
+        user.cart = [];
+        user.appliedCoupon = undefined;
+        user.pointsToRedeem = 0;
+        await user.save({ session });
+
+        createdOrder = order;
+        userSnapshot = user;
+      });
+    } finally {
+      await session.endSession();
     }
 
-    // Clear cart & saved state
-    user.cart = [];
-    user.appliedCoupon = undefined;
-    user.pointsToRedeem = 0;
-    await user.save();
-
-    // Send confirmation email & notification
-    sendOrderConfirmation(user, order);
+    // Side effects run ONLY after transaction commits cleanly
+    sendOrderConfirmation(userSnapshot, createdOrder);
 
     await Notification.create({
-      user: user._id,
+      user: createdOrder.user,
       type: 'order',
       title: 'Order Placed — Pending Payment',
-      message: `Your order #${order.orderNumber} for ₹${order.pricing.total.toFixed(2)} has been created and is pending payment.`,
-      link: `/orders/${order._id}`
+      message: `Your order #${createdOrder.orderNumber} for ₹${createdOrder.pricing.total.toFixed(2)} has been created and is pending payment.`,
+      link: `/orders/${createdOrder._id}`
     });
 
     res.status(201).json({
       success: true,
-      order
+      order: createdOrder
     });
   } catch (err) {
     next(err);
@@ -384,13 +386,13 @@ router.put('/:id/status', protect, adminOnly, adminKey, async (req, res, next) =
     }
 
     const { status, note = '', trackingNumber, carrier } = req.body;
-    const order = await Order.findById(req.params.id).populate('user');
+    const existingOrder = await Order.findById(req.params.id).populate('user');
 
-    if (!order) {
+    if (!existingOrder) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    const currentStatus = order.status;
+    const currentStatus = existingOrder.status;
     const allowed = validTransitions[currentStatus] || [];
     if (!allowed.includes(status) && req.user.role !== 'superadmin') {
       return res.status(400).json({
@@ -399,40 +401,54 @@ router.put('/:id/status', protect, adminOnly, adminKey, async (req, res, next) =
       });
     }
 
-    order.status = status;
-    order.statusHistory.push({
-      status,
-      note: note || `Status updated to ${status}`,
-      updatedBy: req.user.name || 'Admin'
-    });
-
-    if (trackingNumber) order.delivery.trackingNumber = trackingNumber;
-    if (carrier) order.delivery.carrier = carrier;
-
-    if (status === 'shipped') {
-      order.delivery.estimatedDate = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
-    }
-    if (status === 'delivered') {
-      order.delivery.deliveredAt = Date.now();
-      order.payment.status = 'paid';
-      order.payment.paidAt = Date.now();
-
-      if (order.user && order.pointsEarned > 0) {
-        await User.updateOne({ _id: order.user._id }, { $inc: { points: order.pointsEarned } });
+    let order;
+    if (status === 'cancelled') {
+      // Restore reserved stock EXACTLY ONCE when admin cancels before shipping
+      order = await releaseOrderStockOnce({
+        orderId: existingOrder._id,
+        newStatus: 'cancelled',
+        reason: note || 'Cancelled by admin',
+        updatedBy: req.user.name || 'Admin',
+        allowedStatuses: ['pending', 'confirmed', 'processing']
+      });
+      if (!order) {
+        return res.status(409).json({
+          success: false,
+          message: 'Order could not be cancelled (already cancelled, shipped, or stock already released).'
+        });
       }
-    }
+      await order.populate('user');
+    } else {
+      existingOrder.status = status;
+      existingOrder.statusHistory.push({
+        status,
+        note: note || `Status updated to ${status}`,
+        updatedBy: req.user.name || 'Admin'
+      });
 
-    try {
-      await order.save();
-    } catch (saveErr) {
-      // Roll back claimed coupon if order failed to save
-      if (claimedCouponId) {
-        await Coupon.updateOne(
-          { _id: claimedCouponId },
-          { $inc: { usedCount: -1 }, $pop: { usedBy: 1 } }
-        );
+      if (trackingNumber) existingOrder.delivery.trackingNumber = trackingNumber;
+      if (carrier) existingOrder.delivery.carrier = carrier;
+
+      if (status === 'shipped') {
+        existingOrder.delivery.estimatedDate = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+        existingOrder.reservationExpiresAt = null;
       }
-      throw saveErr;
+      if (status === 'delivered') {
+        existingOrder.delivery.deliveredAt = Date.now();
+        existingOrder.payment.status = 'paid';
+        existingOrder.payment.paidAt = Date.now();
+        existingOrder.reservationExpiresAt = null;
+
+        if (existingOrder.user && existingOrder.pointsEarned > 0) {
+          await User.updateOne(
+            { _id: existingOrder.user._id },
+            { $inc: { points: existingOrder.pointsEarned } }
+          );
+        }
+      }
+
+      await existingOrder.save();
+      order = existingOrder;
     }
 
     if (order.user) {
@@ -463,6 +479,7 @@ router.put('/:id/status', protect, adminOnly, adminKey, async (req, res, next) =
 });
 
 // @route   POST /api/orders/:id/cancel
+// Cancels the logged-in user's own order before shipping and restores stock EXACTLY ONCE.
 router.post('/:id/cancel', protect, async (req, res, next) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
@@ -470,63 +487,51 @@ router.post('/:id/cancel', protect, async (req, res, next) => {
     }
 
     const { reason = 'Cancelled by customer' } = req.body || {};
-    const order = await Order.findById(req.params.id);
 
-    if (!order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    if (order.user.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ success: false, message: 'Unauthorized' });
-    }
-
-    if (!['pending', 'confirmed'].includes(order.status)) {
-      return res.status(400).json({
-        success: false,
-        message: `Order cannot be cancelled in '${order.status}' stage.`
-      });
-    }
-
-    order.status = 'cancelled';
-    order.cancelReason = reason;
-    order.statusHistory.push({
-      status: 'cancelled',
-      note: reason,
-      updatedBy: req.user.name
+    const updatedOrder = await releaseOrderStockOnce({
+      orderId: req.params.id,
+      userId: req.user._id,
+      newStatus: 'cancelled',
+      reason,
+      updatedBy: req.user.name || 'Customer',
+      allowedStatuses: ['pending', 'confirmed']
     });
 
-    // Restore product stock
-    for (const item of order.items) {
-      await Product.updateOne(
-        { _id: item.product, 'variants.sku': item.variant.sku },
-        { $inc: { 'variants.$.stock': item.quantity, totalSold: -item.quantity } }
-      );
-    }
-
-    try {
-      await order.save();
-    } catch (saveErr) {
-      // Roll back claimed coupon if order failed to save
-      if (claimedCouponId) {
-        await Coupon.updateOne(
-          { _id: claimedCouponId },
-          { $inc: { usedCount: -1 }, $pop: { usedBy: 1 } }
-        );
+    if (!updatedOrder) {
+      const existing = await Order.findById(req.params.id);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Order not found' });
       }
-      throw saveErr;
+      if (existing.user.toString() !== req.user._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Unauthorized' });
+      }
+      if (existing.status === 'cancelled') {
+        return res.status(409).json({
+          success: false,
+          message: 'Order is already cancelled.'
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        message: `Order cannot be cancelled in '${existing.status}' stage.`
+      });
     }
 
     await AuditLog.create({
       admin: req.user._id,
       action: 'CANCEL_ORDER',
       resourceType: 'Order',
-      resourceId: order._id.toString(),
+      resourceId: updatedOrder._id.toString(),
       details: { reason },
       ipAddress: req.ip,
       userAgent: req.get('User-Agent')
     });
 
-    res.json({ success: true, message: 'Order cancelled and stock restored', order });
+    res.json({
+      success: true,
+      message: 'Order cancelled and stock restored',
+      order: updatedOrder
+    });
   } catch (err) {
     next(err);
   }

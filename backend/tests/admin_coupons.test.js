@@ -287,6 +287,8 @@ describe('Phase 4: Admin Panel, X-Admin-Key & Atomic Coupon Limits', () => {
 
     // Winner's order got the exact ₹250 flat discount calculated on server
     const winner = orderA.statusCode === 201 ? orderA.body.order : orderB.body.order;
+    const loserToken = orderA.statusCode === 201 ? buyerBToken : buyerAToken;
+    await request(app).delete('/api/cart').set('Authorization', `Bearer ${loserToken}`);
     expect(winner.pricing.couponCode).toBe('ONLYONE');
     expect(winner.pricing.couponDiscount).toBe(250);
     // subtotal 2000 + shipping 0 + GST 360 - coupon 250 = 2110
