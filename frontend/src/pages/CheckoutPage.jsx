@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useSelector, useDispatch } from 'react-redux';
 import toast from 'react-hot-toast';
-import { FiLock, FiGift, FiClock, FiTag, FiX } from 'react-icons/fi';
-import { orderAPI, couponAPI } from '../services/api';
+import { FiLock, FiGift, FiAlertCircle, FiTag, FiX } from 'react-icons/fi';
+import { orderAPI, couponAPI, paymentAPI } from '../services/api';
+import DemoPaymentPanel from '../components/common/DemoPaymentPanel';
 import {
   clearCartState,
   applyCartCouponThunk,
@@ -20,12 +21,23 @@ const CheckoutPage = () => {
   const [publicCoupons, setPublicCoupons] = useState([]);
   const [couponInput, setCouponInput] = useState('');
   const [applyingCoupon, setApplyingCoupon] = useState(false);
+  const [paymentConfig, setPaymentConfig] = useState({ mode: 'disabled', isDemo: false, label: '' });
+  const [pendingDemoOrder, setPendingDemoOrder] = useState(null);
 
   useEffect(() => {
     couponAPI
       .getPublic()
       .then((res) => setPublicCoupons(res.data.coupons || []))
       .catch(() => setPublicCoupons([]));
+    paymentAPI
+      .getConfig()
+      .then((res) => {
+        setPaymentConfig(res.data);
+        if (res.data.mode === 'mock') {
+          setPaymentMethod('mock');
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const handleApplyCoupon = async (code) => {
@@ -77,7 +89,22 @@ const CheckoutPage = () => {
       navigate('/login');
       return;
     }
-    if (items.length === 0) {
+    if (pendingDemoOrder) {
+    return (
+      <div className="min-h-screen bg-[#faf8f5] pt-28 pb-20 px-4">
+        <div className="max-w-2xl mx-auto">
+          <DemoPaymentPanel
+            order={pendingDemoOrder}
+            onComplete={(updatedOrder) => {
+              navigate(`/orders/${updatedOrder._id}`);
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (items.length === 0) {
       toast.error('Your cart is empty');
       return;
     }
@@ -90,8 +117,15 @@ const CheckoutPage = () => {
         pointsToRedeem
       });
 
-      toast.success(`Order #${data.order.orderNumber} placed — pending payment!`);
       dispatch(clearCartState());
+
+      if (paymentMethod === 'mock' && paymentConfig.mode === 'mock') {
+        setPendingDemoOrder(data.order);
+        toast.success(`Order #${data.order.orderNumber} created — complete demo payment below.`);
+        return;
+      }
+
+      toast.success(`Order #${data.order.orderNumber} placed — pending payment!`);
       navigate(`/orders/${data.order._id}`);
     } catch (err) {
       toast.error(err.response?.data?.message || 'Order placement failed');
@@ -99,6 +133,21 @@ const CheckoutPage = () => {
       setLoading(false);
     }
   };
+
+  if (pendingDemoOrder) {
+    return (
+      <div className="min-h-screen bg-[#faf8f5] pt-28 pb-20 px-4">
+        <div className="max-w-2xl mx-auto">
+          <DemoPaymentPanel
+            order={pendingDemoOrder}
+            onComplete={(updatedOrder) => {
+              navigate(`/orders/${updatedOrder._id}`);
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
 
   if (items.length === 0) {
     return (
@@ -224,28 +273,34 @@ const CheckoutPage = () => {
                   </span>
                 </label>
 
-                <label className="flex items-center justify-between p-4 rounded-2xl border border-cream cursor-pointer bg-[#faf8f5]">
-                  <div className="flex items-center space-x-3">
-                    <input
-                      type="radio"
-                      name="payment"
-                      value="razorpay"
-                      checked={paymentMethod === 'razorpay'}
-                      onChange={() => setPaymentMethod('razorpay')}
-                      className="accent-navy"
-                    />
-                    <span className="font-bold text-xs text-navy">Razorpay (Test Mode — coming in Phase 5)</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <FiClock className="w-4 h-4 text-amber-600" />
-                    <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded-full">
-                      Pending Payment
-                    </span>
-                  </div>
-                </label>
-                <p className="text-[11px] text-gray-500 px-1">
-                  All new orders are saved as <strong>Pending Payment</strong>. Online payment will be turned on in Phase 5.
-                </p>
+                {paymentConfig.mode === 'mock' && (
+                  <label className="flex items-center justify-between p-4 rounded-2xl border border-gold/60 cursor-pointer bg-amber-50/50">
+                    <div className="flex items-center space-x-3">
+                      <input
+                        type="radio"
+                        name="payment"
+                        value="mock"
+                        checked={paymentMethod === 'mock'}
+                        onChange={() => setPaymentMethod('mock')}
+                        className="accent-navy"
+                      />
+                      <div>
+                        <span className="font-bold text-xs text-navy block">
+                          Demo payment, no real money
+                        </span>
+                        <span className="text-[10px] text-amber-800">
+                          Test Simulate success, Simulate failure, or Cancel (auto-disabled in production)
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <FiAlertCircle className="w-4 h-4 text-amber-600" />
+                      <span className="text-[10px] bg-amber-100 text-amber-900 font-bold px-2 py-0.5 rounded-full whitespace-nowrap">
+                        Demo Only
+                      </span>
+                    </div>
+                  </label>
+                )}
               </div>
             </div>
 

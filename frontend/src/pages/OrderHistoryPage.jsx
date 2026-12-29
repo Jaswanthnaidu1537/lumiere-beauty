@@ -1,14 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { orderAPI } from '../services/api';
+import { orderAPI, paymentAPI } from '../services/api';
 import toast from 'react-hot-toast';
 import { FiPackage, FiTruck, FiCheckCircle, FiClock, FiXCircle } from 'react-icons/fi';
+import DemoPaymentPanel from '../components/common/DemoPaymentPanel';
 
 const OrderHistoryPage = () => {
   const { id: selectedOrderId } = useParams();
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filterStatus, setFilterStatus] = useState('all');
+  const [paymentConfig, setPaymentConfig] = useState({ mode: 'disabled', isDemo: false });
+  const [activeDemoOrderId, setActiveDemoOrderId] = useState(null);
 
   const fetchOrders = async () => {
     setLoading(true);
@@ -24,6 +27,10 @@ const OrderHistoryPage = () => {
 
   useEffect(() => {
     fetchOrders();
+    paymentAPI
+      .getConfig()
+      .then((res) => setPaymentConfig(res.data))
+      .catch(() => {});
   }, []);
 
   const handleCancelOrder = async (orderId) => {
@@ -145,6 +152,16 @@ const OrderHistoryPage = () => {
                   </div>
 
                   <div className="flex gap-3">
+                    {paymentConfig.mode === 'mock' && order.status === 'pending' && order.payment?.status === 'pending' && (
+                      <button
+                        onClick={() =>
+                          setActiveDemoOrderId(activeDemoOrderId === order._id ? null : order._id)
+                        }
+                        className="text-xs px-3 py-1 bg-amber-100 text-amber-900 rounded-full font-bold hover:bg-amber-200 transition"
+                      >
+                        {activeDemoOrderId === order._id ? 'Hide Demo Payment' : 'Pay (Demo)'}
+                      </button>
+                    )}
                     {['pending', 'confirmed'].includes(order.status) && (
                       <button
                         onClick={() => handleCancelOrder(order._id)}
@@ -155,6 +172,18 @@ const OrderHistoryPage = () => {
                     )}
                   </div>
                 </div>
+
+                {activeDemoOrderId === order._id && paymentConfig.mode === 'mock' && (
+                  <div className="mt-4">
+                    <DemoPaymentPanel
+                      order={order}
+                      onComplete={() => {
+                        setActiveDemoOrderId(null);
+                        fetchOrders();
+                      }}
+                    />
+                  </div>
+                )}
               </div>
             ))}
           </div>

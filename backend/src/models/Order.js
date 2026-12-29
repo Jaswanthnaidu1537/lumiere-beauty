@@ -57,8 +57,11 @@ const orderSchema = new mongoose.Schema(
     },
     statusHistory: [statusHistorySchema],
     payment: {
-      method: { type: String, enum: ['cod', 'razorpay', 'upi'], default: 'cod' },
+      method: { type: String, enum: ['cod', 'razorpay', 'upi', 'mock'], default: 'cod' },
       status: { type: String, enum: ['pending', 'paid', 'failed', 'refunded'], default: 'pending' },
+      mockPaymentId: { type: String, default: '' },
+      failureReason: { type: String, default: '' },
+      isDemo: { type: Boolean, default: false },
       razorpayOrderId: { type: String, default: '' },
       razorpayPaymentId: { type: String, default: '' },
       razorpaySignature: { type: String, default: '' },

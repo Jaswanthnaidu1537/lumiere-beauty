@@ -208,6 +208,12 @@ export const notificationAPI = {
   markAllRead: () => API.put('/notifications/read-all')
 };
 
+export const paymentAPI = {
+  getConfig: () => API.get('/payments/config'),
+  createMockSession: (orderId) => API.post('/payments/mock/session', { orderId }),
+  completeMock: (orderId, outcome) => API.post('/payments/mock/complete', { orderId, outcome })
+};
+
 export const quizAPI = {
   submitQuiz: (answers) => API.post('/quiz/results', answers)
 };

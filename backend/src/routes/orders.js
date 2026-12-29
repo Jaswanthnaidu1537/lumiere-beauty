@@ -44,7 +44,7 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
   try {
     const { shippingAddress, paymentMethod = 'cod', pointsToRedeem = 0 } = req.body || {};
 
-    const allowedMethods = ['cod', 'razorpay', 'upi'];
+    const allowedMethods = ['cod', 'razorpay', 'upi', 'mock'];
     if (!allowedMethods.includes(paymentMethod)) {
       return res.status(400).json({ success: false, message: `Unsupported payment method: ${paymentMethod}` });
     }
