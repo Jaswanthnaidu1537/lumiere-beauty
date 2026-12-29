@@ -4,7 +4,7 @@ services:
     runtime: node
     region: singapore
     plan: free
-    rootDir: lumiere-beauty/backend
+    rootDir: backend
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /api/health
