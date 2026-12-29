@@ -31,12 +31,16 @@ const getRefreshSecret = () => {
 
 const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
-const getRefreshCookieOptions = () => ({
-  httpOnly: true,
-  secure: process.env.NODE_ENV === 'production',
-  sameSite: 'lax',
-  path: '/api/auth'
-});
+const getRefreshCookieOptions = () => {
+  const isProd = process.env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: isProd,
+    // Cross-site Vercel -> Render refresh requests require SameSite=None + Secure in production
+    sameSite: isProd ? 'none' : 'lax',
+    path: '/api/auth'
+  };
+};
 
 // Token Generators
 const generateAccessToken = (user) => {

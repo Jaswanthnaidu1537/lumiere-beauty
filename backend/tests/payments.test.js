@@ -74,6 +74,7 @@ describe('Phase 5: Demo / Mock Payment (Isolated Service & Double-Process Protec
   afterEach(() => {
     process.env.NODE_ENV = originalNodeEnv;
     process.env.PAYMENT_MODE = 'mock';
+    delete process.env.ENABLE_DEMO_PAYMENTS;
   });
 
   afterAll(async () => {
@@ -89,20 +90,29 @@ describe('Phase 5: Demo / Mock Payment (Isolated Service & Double-Process Protec
     expect(devRes.body.isDemo).toBe(true);
     expect(devRes.body.label).toBe('Demo payment, no real money');
 
-    // Simulate production with PAYMENT_MODE still accidentally set to 'mock'
+    // Simulate production with PAYMENT_MODE still accidentally set to 'mock' (WITHOUT explicit opt-in)
     process.env.NODE_ENV = 'production';
     process.env.PAYMENT_MODE = 'mock';
+    delete process.env.ENABLE_DEMO_PAYMENTS;
     const prodRes = await request(app).get('/api/payments/config');
     expect(prodRes.statusCode).toBe(200);
     expect(prodRes.body.mode).not.toBe('mock');
     expect(prodRes.body.isDemo).toBe(false);
 
-    // Mock endpoints must return 403 in production
+    // Mock endpoints must return 403 in production without ENABLE_DEMO_PAYMENTS=true
     const blockedRes = await request(app)
       .post('/api/payments/mock/complete')
       .set('Authorization', `Bearer ${buyerAToken}`)
       .send({ orderId: '507f1f77bcf86cd799439011', outcome: 'success' });
     expect(blockedRes.statusCode).toBe(403);
+
+    // With explicit demo opt-in (ENABLE_DEMO_PAYMENTS=true), demo mode is enabled intentionally
+    process.env.ENABLE_DEMO_PAYMENTS = 'true';
+    const optInRes = await request(app).get('/api/payments/config');
+    expect(optInRes.statusCode).toBe(200);
+    expect(optInRes.body.mode).toBe('mock');
+    expect(optInRes.body.isDemo).toBe(true);
+    expect(optInRes.body.label).toBe('Demo payment, no real money');
   });
 
   test('Simulate success uses server total, blocks other users, and prevents double-processing', async () => {

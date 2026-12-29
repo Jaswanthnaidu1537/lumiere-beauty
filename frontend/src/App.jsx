@@ -4,6 +4,7 @@ import { Provider, useDispatch, useSelector } from 'react-redux';
 import { Toaster } from 'react-hot-toast';
 import store from './store';
 import { fetchCart } from './store/slices/cartSlice';
+import { fetchCurrentUser } from './store/slices/authSlice';
 
 import Navbar from './components/layout/Navbar';
 import Footer from './components/layout/Footer';
@@ -25,6 +26,13 @@ import AdminDashboardPage from './pages/AdminDashboardPage';
 function AppContent() {
   const dispatch = useDispatch();
   const { user, accessToken } = useSelector((state) => state.auth);
+
+  // On app load / refresh, verify session (triggers HttpOnly refresh cookie if 15m token expired)
+  useEffect(() => {
+    if (accessToken) {
+      dispatch(fetchCurrentUser());
+    }
+  }, [dispatch, accessToken]);
 
   // Always load the logged-in user's saved MongoDB cart on page load / re-login
   useEffect(() => {

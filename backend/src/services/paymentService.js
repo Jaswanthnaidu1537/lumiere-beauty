@@ -6,15 +6,20 @@ const { releaseOrderStockOnce } = require('./stockService');
 const DEMO_LABEL = 'Demo payment, no real money';
 
 /**
- * Mock payments are NEVER allowed in production,
- * even if someone accidentally sets PAYMENT_MODE=mock.
+ * Mock payments are ONLY enabled through an explicit demo setting:
+ * - In development/test: requires PAYMENT_MODE=mock
+ * - In production: BLOCKED by default; requires BOTH PAYMENT_MODE=mock
+ *   AND ENABLE_DEMO_PAYMENTS=true to be explicitly set.
  */
 const isMockPaymentAllowed = () => {
-  if (process.env.NODE_ENV === 'production') {
+  const mode = (process.env.PAYMENT_MODE || '').trim().toLowerCase();
+  if (mode !== 'mock') {
     return false;
   }
-  const mode = (process.env.PAYMENT_MODE || '').trim().toLowerCase();
-  return mode === 'mock';
+  if (process.env.NODE_ENV === 'production') {
+    return process.env.ENABLE_DEMO_PAYMENTS === 'true';
+  }
+  return true;
 };
 
 const getPaymentConfig = () => {
