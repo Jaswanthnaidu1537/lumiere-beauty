@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const Category = require('../models/Category');
 const Product = require('../models/Product');
-const { protect, adminOnly } = require('../middleware/auth');
+const { protect, adminOnly, adminKey } = require('../middleware/auth');
 
 // @route   GET /api/categories
 router.get('/', async (req, res, next) => {
@@ -53,7 +53,7 @@ router.get('/:slug', async (req, res, next) => {
 });
 
 // @route   POST /api/categories
-router.post('/', protect, adminOnly, async (req, res, next) => {
+router.post('/', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
     const category = await Category.create(req.body);
     res.status(201).json({ success: true, category });
@@ -63,7 +63,7 @@ router.post('/', protect, adminOnly, async (req, res, next) => {
 });
 
 // @route   PUT /api/categories/:id
-router.put('/:id', protect, adminOnly, async (req, res, next) => {
+router.put('/:id', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
     const category = await Category.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
     if (!category) {
@@ -76,7 +76,7 @@ router.put('/:id', protect, adminOnly, async (req, res, next) => {
 });
 
 // @route   DELETE /api/categories/:id
-router.delete('/:id', protect, adminOnly, async (req, res, next) => {
+router.delete('/:id', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
     const productsLinked = await Product.countDocuments({ category: req.params.id, isActive: true });
     if (productsLinked > 0) {

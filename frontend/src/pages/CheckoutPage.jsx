@@ -1,17 +1,56 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useSelector, useDispatch } from 'react-redux';
 import toast from 'react-hot-toast';
-import { FiLock, FiGift, FiClock } from 'react-icons/fi';
-import { orderAPI } from '../services/api';
-import { clearCartState } from '../store/slices/cartSlice';
+import { FiLock, FiGift, FiClock, FiTag, FiX } from 'react-icons/fi';
+import { orderAPI, couponAPI } from '../services/api';
+import {
+  clearCartState,
+  applyCartCouponThunk,
+  removeCartCouponThunk
+} from '../store/slices/cartSlice';
 
 const CheckoutPage = () => {
   const dispatch = useDispatch();
   const navigate = useNavigate();
 
-  const { items, pricing } = useSelector((state) => state.cart);
+  const { items, pricing, coupon } = useSelector((state) => state.cart);
   const { user } = useSelector((state) => state.auth);
+
+  const [publicCoupons, setPublicCoupons] = useState([]);
+  const [couponInput, setCouponInput] = useState('');
+  const [applyingCoupon, setApplyingCoupon] = useState(false);
+
+  useEffect(() => {
+    couponAPI
+      .getPublic()
+      .then((res) => setPublicCoupons(res.data.coupons || []))
+      .catch(() => setPublicCoupons([]));
+  }, []);
+
+  const handleApplyCoupon = async (code) => {
+    const clean = (code || '').trim().toUpperCase();
+    if (!clean) return;
+    setApplyingCoupon(true);
+    try {
+      const res = await dispatch(applyCartCouponThunk(clean)).unwrap();
+      toast.success(res.message || `Coupon '${clean}' applied!`);
+      setCouponInput('');
+    } catch (err) {
+      toast.error(err || 'Could not apply coupon');
+    } finally {
+      setApplyingCoupon(false);
+    }
+  };
+
+  const handleRemoveCoupon = async () => {
+    try {
+      await dispatch(removeCartCouponThunk()).unwrap();
+      toast.success('Coupon removed');
+    } catch (err) {
+      toast.error(err || 'Could not remove coupon');
+    }
+  };
 
   const defaultAddr = user?.addresses?.[0];
   const [address, setAddress] = useState({
@@ -254,6 +293,82 @@ const CheckoutPage = () => {
               ))}
             </div>
 
+            {/* Available Public Coupons */}
+            <div className="pt-3 border-t border-cream space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-navy">
+                <FiTag className="text-gold" /> Coupons & Offers
+              </div>
+
+              {coupon ? (
+                <div className="flex items-center justify-between p-2.5 rounded-xl bg-green-50 border border-green-200 text-xs">
+                  <span className="font-bold text-green-800">
+                    {coupon.code} applied (-₹{(pricing.couponDiscount || 0).toFixed(2)})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleRemoveCoupon}
+                    className="text-red-600 font-bold hover:underline flex items-center gap-1"
+                  >
+                    <FiX className="w-3.5 h-3.5" /> Remove
+                  </button>
+                </div>
+              ) : (
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="Enter coupon code"
+                    value={couponInput}
+                    onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                    className="flex-1 px-3 py-2 text-xs border border-cream rounded-lg uppercase focus:outline-none focus:border-navy"
+                  />
+                  <button
+                    type="button"
+                    disabled={applyingCoupon || !couponInput.trim()}
+                    onClick={() => handleApplyCoupon(couponInput)}
+                    className="px-4 py-2 bg-navy text-cream text-xs font-bold rounded-lg hover:bg-rose-dark transition disabled:opacity-50"
+                  >
+                    Apply
+                  </button>
+                </div>
+              )}
+
+              {publicCoupons.length > 0 && !coupon && (
+                <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
+                  {publicCoupons.map((c) => {
+                    const meetsMin = (pricing.subtotal || 0) >= (c.minOrderValue || 0);
+                    return (
+                      <div
+                        key={c._id}
+                        className="p-2.5 rounded-xl bg-[#faf8f5] border border-cream flex items-center justify-between gap-2 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold text-navy tracking-wide">{c.code}</span>
+                          <span className="ml-2 text-gold font-semibold">
+                            {c.type === 'percentage' ? `${c.value}% OFF` : `₹${c.value} OFF`}
+                          </span>
+                          {c.description && <p className="text-gray-500 truncate">{c.description}</p>}
+                          <p className="text-[10px] text-gray-400">
+                            Min ₹{c.minOrderValue || 0}
+                            {c.maxDiscount > 0 ? ` • Max ₹${c.maxDiscount}` : ''}
+                            {` • Exp ${new Date(c.expiresAt).toLocaleDateString()}`}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={applyingCoupon || !meetsMin}
+                          onClick={() => handleApplyCoupon(c.code)}
+                          className="px-3 py-1 bg-rose text-navy font-bold rounded-full hover:bg-rose-dark transition disabled:opacity-40 whitespace-nowrap"
+                          title={meetsMin ? 'Apply coupon' : `Add ₹${(c.minOrderValue - (pricing.subtotal || 0)).toFixed(0)} more to use`}
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             <div className="pt-3 border-t border-cream space-y-1.5 text-xs text-gray-600">
               <div className="flex justify-between">
                 <span>Subtotal</span>
@@ -267,6 +382,12 @@ const CheckoutPage = () => {
                 <span>GST Tax (18%)</span>
                 <span>₹{pricing.taxAmount?.toFixed(2)}</span>
               </div>
+              {pricing.couponDiscount > 0 && (
+                <div className="flex justify-between text-green-700 font-bold">
+                  <span>Coupon ({coupon?.code})</span>
+                  <span>-₹{pricing.couponDiscount?.toFixed(2)}</span>
+                </div>
+              )}
               {pointsDiscountPreview > 0 && (
                 <div className="flex justify-between text-rose-dark font-bold">
                   <span>Points Discount</span>

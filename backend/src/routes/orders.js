@@ -10,6 +10,7 @@ const AuditLog = require('../models/AuditLog');
 const { protect, adminOnly, adminKey } = require('../middleware/auth');
 const { orderLimiter } = require('../middleware/rateLimiter');
 const { sendOrderConfirmation, sendOrderStatusUpdate } = require('../services/emailService');
+const { computeCouponDiscount, checkCouponEligibility } = require('../utils/couponUtils');
 
 // Helper to validate status transitions
 const validTransitions = {
@@ -129,29 +130,57 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
 
     let couponDiscount = 0;
     let couponCode = '';
+    let claimedCouponId = null;
+
     if (user.appliedCoupon?.code) {
-      const coupon = await Coupon.findOne({ code: user.appliedCoupon.code, isActive: true });
-      if (
-        coupon &&
-        new Date(coupon.expiresAt) > new Date() &&
-        coupon.usedCount < coupon.usageLimit &&
-        subtotal >= coupon.minOrderValue
-      ) {
-        couponCode = coupon.code;
-        if (coupon.type === 'percentage') {
-          couponDiscount = (subtotal * coupon.value) / 100;
-          if (coupon.maxDiscount > 0 && couponDiscount > coupon.maxDiscount) {
-            couponDiscount = coupon.maxDiscount;
+      const candidateCode = String(user.appliedCoupon.code).trim().toUpperCase();
+      const now = new Date();
+
+      // Atomic claim: prevents simultaneous orders from exceeding usageLimit OR perUserLimit
+      const claimedCoupon = await Coupon.findOneAndUpdate(
+        {
+          code: candidateCode,
+          isActive: true,
+          expiresAt: { $gt: now },
+          minOrderValue: { $lte: subtotal },
+          $expr: {
+            $and: [
+              { $lt: ['$usedCount', '$usageLimit'] },
+              {
+                $lt: [
+                  {
+                    $size: {
+                      $filter: {
+                        input: { $ifNull: ['$usedBy', []] },
+                        as: 'u',
+                        cond: { $eq: ['$$u', user._id] }
+                      }
+                    }
+                  },
+                  { $ifNull: ['$perUserLimit', 1] }
+                ]
+              }
+            ]
           }
-        } else {
-          couponDiscount = coupon.value;
-        }
-        couponDiscount = Number(couponDiscount.toFixed(2));
-        await Coupon.updateOne(
-          { _id: coupon._id },
-          { $inc: { usedCount: 1 }, $push: { usedBy: user._id } }
-        );
+        },
+        {
+          $inc: { usedCount: 1 },
+          $push: { usedBy: user._id }
+        },
+        { returnDocument: 'after' }
+      );
+
+      if (!claimedCoupon) {
+        const existingCoupon = await Coupon.findOne({ code: candidateCode });
+        const reason =
+          checkCouponEligibility(existingCoupon, subtotal, user._id) ||
+          'Coupon is no longer available';
+        return res.status(400).json({ success: false, message: reason });
       }
+
+      claimedCouponId = claimedCoupon._id;
+      couponCode = claimedCoupon.code;
+      couponDiscount = computeCouponDiscount(claimedCoupon, subtotal);
     }
 
     // Redeem Loyalty Points (100 pts = ₹10)
@@ -207,7 +236,18 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
       pointsEarned
     });
 
-    await order.save();
+    try {
+      await order.save();
+    } catch (saveErr) {
+      // Roll back claimed coupon if order failed to save
+      if (claimedCouponId) {
+        await Coupon.updateOne(
+          { _id: claimedCouponId },
+          { $inc: { usedCount: -1 }, $pop: { usedBy: 1 } }
+        );
+      }
+      throw saveErr;
+    }
 
     // Update stock & totalSold (atomic reservation + expiry will be added in Phase 6)
     for (const item of orderItems) {
@@ -249,13 +289,12 @@ router.post('/', protect, orderLimiter, async (req, res, next) => {
 });
 
 // @route   GET /api/orders
+// "My Orders" — ALWAYS scoped to the logged-in user's ID for every role (including admins).
+// Admins must use GET /api/admin/orders to view all customers' orders.
 router.get('/', protect, async (req, res, next) => {
   try {
     const { status, dateFrom, dateTo, search, page = 1, limit = 10 } = req.query;
-    const isCustomer = req.user.role === 'customer';
-
-    // Customers can strictly see only their own orders
-    const query = isCustomer ? { user: req.user._id } : {};
+    const query = { user: req.user._id };
 
     if (status) query.status = status;
     if (dateFrom || dateTo) {
@@ -327,7 +366,7 @@ router.get('/:id', protect, async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    if (req.user.role === 'customer' && order.user._id.toString() !== req.user._id.toString()) {
+    if (order.user._id.toString() !== req.user._id.toString()) {
       return res.status(403).json({ success: false, message: 'Access denied to this order' });
     }
 
@@ -383,7 +422,18 @@ router.put('/:id/status', protect, adminOnly, adminKey, async (req, res, next) =
       }
     }
 
-    await order.save();
+    try {
+      await order.save();
+    } catch (saveErr) {
+      // Roll back claimed coupon if order failed to save
+      if (claimedCouponId) {
+        await Coupon.updateOne(
+          { _id: claimedCouponId },
+          { $inc: { usedCount: -1 }, $pop: { usedBy: 1 } }
+        );
+      }
+      throw saveErr;
+    }
 
     if (order.user) {
       sendOrderStatusUpdate(order.user, order);
@@ -426,7 +476,7 @@ router.post('/:id/cancel', protect, async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    if (req.user.role === 'customer' && order.user.toString() !== req.user._id.toString()) {
+    if (order.user.toString() !== req.user._id.toString()) {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
@@ -453,7 +503,18 @@ router.post('/:id/cancel', protect, async (req, res, next) => {
       );
     }
 
-    await order.save();
+    try {
+      await order.save();
+    } catch (saveErr) {
+      // Roll back claimed coupon if order failed to save
+      if (claimedCouponId) {
+        await Coupon.updateOne(
+          { _id: claimedCouponId },
+          { $inc: { usedCount: -1 }, $pop: { usedBy: 1 } }
+        );
+      }
+      throw saveErr;
+    }
 
     await AuditLog.create({
       admin: req.user._id,

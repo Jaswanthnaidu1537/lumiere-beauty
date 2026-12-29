@@ -5,6 +5,7 @@ const User = require('../models/User');
 const Product = require('../models/Product');
 const Coupon = require('../models/Coupon');
 const { protect } = require('../middleware/auth');
+const { computeCouponDiscount, checkCouponEligibility } = require('../utils/couponUtils');
 
 const parsePositiveInt = (val) => {
   if (val === undefined || val === null || val === '' || typeof val === 'boolean') return null;
@@ -57,18 +58,10 @@ const calculateCartTotals = (items, coupon = null, pointsToRedeem = 0, userPoint
 
   let couponDiscount = 0;
   if (coupon && coupon.isActive && new Date(coupon.expiresAt) > new Date()) {
-    if (subtotal >= coupon.minOrderValue) {
-      if (coupon.type === 'percentage') {
-        couponDiscount = (subtotal * coupon.value) / 100;
-        if (coupon.maxDiscount > 0 && couponDiscount > coupon.maxDiscount) {
-          couponDiscount = coupon.maxDiscount;
-        }
-      } else {
-        couponDiscount = coupon.value;
-      }
+    if (subtotal >= (coupon.minOrderValue || 0)) {
+      couponDiscount = computeCouponDiscount(coupon, subtotal);
     }
   }
-  couponDiscount = Number(couponDiscount.toFixed(2));
 
   // Loyalty points (100 pts = ₹10)
   const safePointsToRedeem = Number.isInteger(pointsToRedeem) && pointsToRedeem > 0 ? pointsToRedeem : 0;
@@ -291,11 +284,9 @@ router.post('/apply-coupon', protect, async (req, res, next) => {
 
     const user = await User.findById(req.user._id).populate('cart.product');
     const preview = calculateCartTotals(user.cart, null, user.pointsToRedeem || 0, user.points);
-    if (preview.pricing.subtotal < coupon.minOrderValue) {
-      return res.status(400).json({
-        success: false,
-        message: `Minimum order value of ₹${coupon.minOrderValue} required for coupon '${coupon.code}'`
-      });
+    const eligibilityError = checkCouponEligibility(coupon, preview.pricing.subtotal, req.user._id);
+    if (eligibilityError) {
+      return res.status(400).json({ success: false, message: eligibilityError });
     }
 
     user.appliedCoupon = {
@@ -306,6 +297,7 @@ router.post('/apply-coupon', protect, async (req, res, next) => {
       value: coupon.value,
       minOrderValue: coupon.minOrderValue,
       maxDiscount: coupon.maxDiscount,
+      perUserLimit: coupon.perUserLimit,
       isActive: coupon.isActive,
       expiresAt: coupon.expiresAt
     };

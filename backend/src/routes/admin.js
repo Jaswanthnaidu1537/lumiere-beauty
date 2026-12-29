@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const User = require('../models/User');
 const Product = require('../models/Product');
@@ -16,7 +17,7 @@ router.get('/dashboard', async (req, res, next) => {
   try {
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const startOfWeek = new Date(now.setDate(now.getDate() - now.getDay()));
+    const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay());
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
     // Revenue aggregations
@@ -186,6 +187,71 @@ router.get('/analytics', async (req, res, next) => {
   }
 });
 
+// @route   GET /api/admin/orders
+// All customers' orders — protected by router.use(protect, adminOnly, adminKey)
+router.get('/orders', async (req, res, next) => {
+  try {
+    const { status, dateFrom, dateTo, search, page = 1, limit = 20 } = req.query;
+    const query = {};
+
+    if (status) query.status = status;
+    if (dateFrom || dateTo) {
+      query.createdAt = {};
+      if (dateFrom) query.createdAt.$gte = new Date(dateFrom);
+      if (dateTo) query.createdAt.$lte = new Date(dateTo);
+    }
+    if (search) {
+      const safe = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(safe, 'i');
+      query.$or = [{ orderNumber: regex }, { 'shippingAddress.name': regex }];
+    }
+
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 100);
+    const skip = (pageNum - 1) * limitNum;
+
+    const [orders, total] = await Promise.all([
+      Order.find(query)
+        .populate('user', 'name email avatar')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limitNum),
+      Order.countDocuments(query)
+    ]);
+
+    res.json({
+      success: true,
+      orders,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// @route   GET /api/admin/orders/:id
+router.get('/orders/:id', async (req, res, next) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid order ID' });
+    }
+
+    const order = await Order.findById(req.params.id)
+      .populate('user', 'name email phone avatar')
+      .populate('items.product', 'name slug images brand');
+
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    res.json({ success: true, order });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // @route   GET /api/admin/users
 router.get('/users', async (req, res, next) => {
   try {
@@ -242,11 +308,21 @@ router.put('/users/:id/role', superAdminOnly, async (req, res, next) => {
 // @route   PUT /api/admin/users/:id/status
 router.put('/users/:id/status', async (req, res, next) => {
   try {
-    const user = await User.findById(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID' });
+    }
+    if (req.params.id === req.user._id.toString()) {
+      return res.status(400).json({ success: false, message: 'Admins cannot deactivate their own account here' });
+    }
+
+    const user = await User.findById(req.params.id).select('+refreshTokens');
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
     user.isActive = !user.isActive;
+    if (!user.isActive) {
+      user.refreshTokens = [];
+    }
     await user.save();
     res.json({
       success: true,
@@ -306,11 +382,14 @@ router.get('/inventory', async (req, res, next) => {
 router.put('/inventory/bulk-update', async (req, res, next) => {
   try {
     const { updates = [] } = req.body; // array of { productId, sku, stock }
-
     for (const update of updates) {
+      const stock = Number(update.stock);
+      if (!Number.isInteger(stock) || stock < 0) {
+        return res.status(400).json({ success: false, message: 'Stock must be a non-negative whole number' });
+      }
       await Product.updateOne(
         { _id: update.productId, 'variants.sku': update.sku },
-        { $set: { 'variants.$.stock': update.stock } }
+        { $set: { 'variants.$.stock': stock } }
       );
     }
 

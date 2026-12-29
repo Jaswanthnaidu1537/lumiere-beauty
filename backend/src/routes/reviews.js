@@ -3,7 +3,7 @@ const router = express.Router();
 const Review = require('../models/Review');
 const Product = require('../models/Product');
 const Order = require('../models/Order');
-const { protect, adminOnly } = require('../middleware/auth');
+const { protect, adminOnly, adminKey } = require('../middleware/auth');
 
 // @route   GET /api/reviews/product/:productId
 router.get('/product/:productId', async (req, res, next) => {
@@ -112,7 +112,7 @@ router.put('/:id/helpful', protect, async (req, res, next) => {
 });
 
 // @route   PUT /api/reviews/:id/approve
-router.put('/:id/approve', protect, adminOnly, async (req, res, next) => {
+router.put('/:id/approve', protect, adminOnly, adminKey, async (req, res, next) => {
   try {
     const review = await Review.findById(req.params.id);
     if (!review) {

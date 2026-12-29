@@ -8,6 +8,31 @@ const API = axios.create({
   }
 });
 
+// Admin key is NEVER hardcoded or bundled in frontend code/env.
+// It is kept only in memory + sessionStorage for the current browser tab after the admin enters it.
+let inMemoryAdminKey = '';
+
+export const setSessionAdminKey = (key) => {
+  inMemoryAdminKey = (key || '').trim();
+  if (inMemoryAdminKey) {
+    sessionStorage.setItem('sessionAdminKey', inMemoryAdminKey);
+  } else {
+    sessionStorage.removeItem('sessionAdminKey');
+  }
+};
+
+export const getSessionAdminKey = () => {
+  if (inMemoryAdminKey) return inMemoryAdminKey;
+  const stored = sessionStorage.getItem('sessionAdminKey') || '';
+  inMemoryAdminKey = stored;
+  return stored;
+};
+
+export const clearSessionAdminKey = () => {
+  inMemoryAdminKey = '';
+  sessionStorage.removeItem('sessionAdminKey');
+};
+
 // Request Interceptor
 API.interceptors.request.use(
   (config) => {
@@ -15,8 +40,10 @@ API.interceptors.request.use(
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
-    const adminKey = localStorage.getItem('adminKey') || 'LumiereAdminKey@2025!';
-    config.headers['X-Admin-Key'] = adminKey;
+    const adminKey = getSessionAdminKey();
+    if (adminKey) {
+      config.headers['X-Admin-Key'] = adminKey;
+    }
     return config;
   },
   (error) => Promise.reject(error)
@@ -166,6 +193,7 @@ export const reviewAPI = {
 };
 
 export const couponAPI = {
+  getPublic: () => API.get('/coupons/public'),
   getAll: () => API.get('/coupons'),
   create: (data) => API.post('/coupons', data),
   update: (id, data) => API.put(`/coupons/${id}`, data),
@@ -187,6 +215,8 @@ export const quizAPI = {
 export const adminAPI = {
   getDashboard: () => API.get('/admin/dashboard'),
   getAnalytics: () => API.get('/admin/analytics'),
+  getOrders: (params) => API.get('/admin/orders', { params }),
+  getOrderDetail: (id) => API.get(`/admin/orders/${id}`),
   getUsers: (params) => API.get('/admin/users', { params }),
   getUserDetail: (id) => API.get(`/admin/users/${id}`),
   updateUserRole: (id, role) => API.put(`/admin/users/${id}/role`, { role }),

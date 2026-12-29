@@ -1,5 +1,5 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
-import { authAPI } from '../../services/api';
+import { authAPI, clearSessionAdminKey } from '../../services/api';
 
 const userFromStorage = localStorage.getItem('user') ? JSON.parse(localStorage.getItem('user')) : null;
 const tokenFromStorage = localStorage.getItem('accessToken') || null;
@@ -34,6 +34,7 @@ export const logoutUser = createAsyncThunk('auth/logout', async () => {
   }
   localStorage.removeItem('accessToken');
   localStorage.removeItem('user');
+  clearSessionAdminKey();
 });
 
 export const fetchCurrentUser = createAsyncThunk('auth/fetchMe', async (_, { rejectWithValue }) => {
@@ -70,6 +71,7 @@ const authSlice = createSlice({
       state.loading = false;
       localStorage.removeItem('accessToken');
       localStorage.removeItem('user');
+      clearSessionAdminKey();
     }
   },
   extraReducers: (builder) => {
